@@ -42,6 +42,14 @@ Android builds require a working Android SDK/JDK and the SDK versions requested 
 
 Back up existing notes before installing over an older build. An APK signed by another key cannot update that installation in place; do not uninstall an existing copy until its notes are exported. Physical-tablet checks should cover writing while resting a palm, pressure changes, the S Pen button, pinch/rotation, camera/gallery import, backup export/import, and reopening notes after closing the app.
 
+### Android builds on Windows
+
+Use `powershell -NoProfile -ExecutionPolicy Bypass -File tool/build_android.ps1 -Flutter C:/path/to/flutter/bin/flutter.bat`. The execution-policy flag applies to that process only; alternatively use an already permitted PowerShell session. The script completes dependency/plugin generation, disables unrelated desktop tooling only in its own process, builds the ARM64 debug APK, and checks the compiled plugin registrant, required native plugin classes and ARM64/JNI libraries. It does not change global Flutter settings or Windows Developer Mode.
+
+Do not use `--no-pub` to bypass an unsuccessful `flutter pub get`: dependencies may resolve while Android plugin registration is still missing. Gradle now refuses to build if core plugin registration is absent or incomplete. `tool/verify_android_apk.ps1 -ApkPath path/to/app.apk` also checks the compiled output rather than trusting build success alone.
+
+The original v1.1.0 APK had this packaging defect and could report `SharedPreferencesApi.getAll` channel-error before reading any notebook files. Install **v1.1.1 or newer over the existing app**, without uninstalling or clearing data. The v1.1.1 patch retains the same app ID and signing certificate and increments the ARM64 version code from 2002 to 2003. Storage and migration formats are unchanged. Device confirmation of the corrected startup is still required.
+
 The main UI is in `lib/main.dart`; mixed-content page interactions and rendering are in `lib/widgets/note_canvas.dart`; validated document models and edit history are in `lib/models/notebook.dart`; storage, migration and backups are in `lib/services/workspace_store.dart`. Tests cover these modules and the main notebook workflow.
 
 ## Scope

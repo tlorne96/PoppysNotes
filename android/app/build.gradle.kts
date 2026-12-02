@@ -47,3 +47,33 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// A successful Dart build alone does not prove native plugins were registered.
+// An interrupted `flutter pub get` followed by `--no-pub` can omit this file.
+val verifyFlutterPluginRegistration by tasks.registering {
+    val registrant = layout.projectDirectory.file(
+        "src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java"
+    )
+    inputs.file(registrant).optional()
+    doLast {
+        val file = registrant.asFile
+        val source = if (file.isFile) file.readText() else ""
+        val requiredPlugins = listOf(
+            "SharedPreferencesPlugin", "JniPlugin", "JniFlutterPlugin",
+            "ImagePickerPlugin", "FilePickerPlugin"
+        )
+        if (!source.contains("class GeneratedPluginRegistrant") ||
+            requiredPlugins.any { !source.contains(it) }) {
+            throw GradleException(
+                "Android plugin registration is missing or incomplete. " +
+                "Complete flutter pub get successfully before building. " +
+                "On Windows, use tool/build_android.ps1; do not bypass failed " +
+                "plugin preparation with --no-pub."
+            )
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(verifyFlutterPluginRegistration)
+}
