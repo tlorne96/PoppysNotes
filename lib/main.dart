@@ -1,1065 +1,1085 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
-import 'dart:convert';
-import 'dart:ui' as ui;
 
-import 'package:flutter/gestures.dart';
-import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+// Retain the SDK facade for compatibility with the original Flutter project.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'models/notebook.dart';
+import 'services/workspace_store.dart';
+import 'widgets/note_canvas.dart';
+
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const MyApp());
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, this.store});
+  final WorkspaceStore? store;
 
   @override
   State<MyApp> createState() => _MyAppState();
 }
 
-class _MyAppState extends State<MyApp> {
-  static const String _darkModeKey = 'notebook_pro.dark_mode';
-  bool _darkMode = false;
+class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
+  WorkspaceStore? _store;
+  Workspace? _workspace;
+  SharedPreferences? _preferences;
+  final _canvas = GlobalKey<NoteCanvasState>();
+  final _navigator = GlobalKey<NavigatorState>();
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+  final _histories = <String, PageHistory>{};
+  final _search = TextEditingController();
+  Timer? _saveTimer;
+  bool _dark = false;
+  bool _busy = false;
+  int _revision = 0;
+  int _savedRevision = 0;
+  int _writes = 0;
+  String? _error;
+  String? _saveError;
+  List<String> _warnings = [];
+  CanvasTool _tool = CanvasTool.draw;
+  String _pen = 'ballpoint';
+  int _ink = 0xff263f52;
+  double _width = 3;
+  double _fontSize = 24;
+  bool _bold = false;
+  bool _partialEraser = false;
+  String _query = '';
 
   @override
   void initState() {
     super.initState();
-    _restoreTheme();
+    WidgetsBinding.instance.addObserver(this);
+    _load();
   }
 
-  Future<void> _restoreTheme() async {
-    final SharedPreferences preferences = await SharedPreferences.getInstance();
-    if (mounted) setState(() => _darkMode = preferences.getBool(_darkModeKey) ?? false);
+  Future<void> _load() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final store =
+          widget.store ??
+          WorkspaceStore(
+            directory: Directory(
+              '${(await getApplicationSupportDirectory()).path}${Platform.pathSeparator}PoppysNotes',
+            ),
+            preferences: preferences,
+          );
+      final result = await store.load();
+      if (!mounted) return;
+      setState(() {
+        _preferences = preferences;
+        _store = store;
+        _workspace = result.workspace;
+        _warnings = result.warnings;
+        _dark = preferences.getBool('notebook_pro.dark_mode') ?? false;
+        _error = null;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error =
+              'Your notes could not be opened. Existing data has not been reset.\n$error',
+        );
+      }
+    }
   }
 
-  Future<void> _toggleDarkMode() async {
-    setState(() => _darkMode = !_darkMode);
-    final SharedPreferences preferences = await SharedPreferences.getInstance();
-    await preferences.setBool(_darkModeKey, _darkMode);
+  PageHistory get _history =>
+      _histories.putIfAbsent(_workspace!.page.id, PageHistory.new);
+
+  void _beforeEdit() => _history.recordBefore(_workspace!.page);
+
+  void _changed() {
+    if (!mounted) return;
+    setState(() {
+      _revision++;
+      _saveError = null;
+    });
+    _saveTimer?.cancel();
+    _saveTimer = Timer(
+      const Duration(milliseconds: 450),
+      () => unawaited(_flush()),
+    );
+  }
+
+  Future<void> _flush() async {
+    _saveTimer?.cancel();
+    final workspace = _workspace;
+    final store = _store;
+    if (workspace == null || store == null || _savedRevision == _revision) {
+      return;
+    }
+    final revision = _revision;
+    if (mounted) setState(() => _writes++);
+    try {
+      await store.save(workspace);
+      if (mounted) {
+        setState(() {
+          if (revision > _savedRevision) _savedRevision = revision;
+          _saveError = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () =>
+              _saveError = 'Could not save. Your edits are still open. $error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _writes--);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _canvas.currentState?.finishStroke();
+      unawaited(_flush());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _saveTimer?.cancel();
+    // File writes are queued by the store; do not cancel the final snapshot.
+    if (_workspace != null && _store != null && _savedRevision != _revision) {
+      unawaited(_store!.save(_workspace!).catchError((Object _) {}));
+    }
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _undo({bool redo = false}) {
+    _canvas.currentState?.finishStroke();
+    final workspace = _workspace!;
+    final replacement = redo
+        ? _history.redo(workspace.page)
+        : _history.undo(workspace.page);
+    if (replacement == null) return;
+    final index = workspace.section.pages.indexWhere(
+      (page) => page.id == replacement.id,
+    );
+    workspace.section.pages[index] = replacement;
+    _changed();
+  }
+
+  void _select(Notebook notebook, NoteSection section, NotePage page) {
+    _canvas.currentState?.finishStroke();
+    final workspace = _workspace!;
+    workspace.currentNotebookId = notebook.id;
+    workspace.currentSectionId = section.id;
+    workspace.currentPageId = page.id;
+    _changed();
+  }
+
+  Future<String?> _name(String title, String initial) async {
+    final controller = TextEditingController(text: initial);
+    final result = await showDialog<String>(
+      context: _navigator.currentContext!,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 160,
+          onSubmitted: (value) {
+            if (value.trim().isNotEmpty) Navigator.pop(context, value.trim());
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (controller.text.trim().isNotEmpty) {
+                Navigator.pop(context, controller.text.trim());
+              }
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    // Dialog dismissal animations can retain the field for one more frame.
+    Future<void>.delayed(const Duration(seconds: 1), controller.dispose);
+    return result;
+  }
+
+  Future<void> _addNotebook() async {
+    final name = await _name('New notebook', 'My notebook');
+    if (!mounted || name == null) return;
+    _canvas.currentState?.finishStroke();
+    final notebook = Notebook(name: name);
+    _workspace!.notebooks.add(notebook);
+    _select(
+      notebook,
+      notebook.sections.first,
+      notebook.sections.first.pages.first,
+    );
+  }
+
+  Future<void> _addSection() async {
+    final name = await _name('New section', 'Notes');
+    if (!mounted || name == null) return;
+    final notebook = _workspace!.notebook;
+    final section = NoteSection(
+      name: name,
+      color: _sectionColors[notebook.sections.length % _sectionColors.length],
+    );
+    notebook.sections.add(section);
+    _select(notebook, section, section.pages.first);
+  }
+
+  void _addPage() {
+    final workspace = _workspace!;
+    final page = NotePage(title: 'Page ${workspace.section.pages.length + 1}');
+    workspace.section.pages.add(page);
+    _select(workspace.notebook, workspace.section, page);
+  }
+
+  Future<void> _renamePage(NotePage page) async {
+    final name = await _name('Rename page', page.title);
+    if (!mounted || name == null || name == page.title) return;
+    if (page.id == _workspace!.page.id) _beforeEdit();
+    page.title = name;
+    _changed();
+  }
+
+  Future<void> _renameSection(NoteSection section) async {
+    final name = await _name('Rename section', section.name);
+    if (!mounted || name == null) return;
+    section.name = name;
+    _changed();
+  }
+
+  Future<void> _renameNotebook() async {
+    final notebook = _workspace!.notebook;
+    final name = await _name('Rename notebook', notebook.name);
+    if (!mounted || name == null) return;
+    notebook.name = name;
+    _changed();
+  }
+
+  void _duplicatePage(NotePage page) {
+    final json = page.toJson();
+    json['id'] = newId();
+    json['title'] = '${page.title} — copy';
+    for (final key in ['strokes', 'texts', 'images']) {
+      for (final item in json[key] as List<dynamic>) {
+        (item as Map<String, dynamic>)['id'] = newId();
+      }
+    }
+    final copy = NotePage.fromJson(json);
+    _workspace!.section.pages.add(copy);
+    _select(_workspace!.notebook, _workspace!.section, copy);
+  }
+
+  Future<void> _deletePage(NotePage page) async {
+    final confirmed = await showDialog<bool>(
+      context: _navigator.currentContext!,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete this page?'),
+        content: Text(
+          '“${page.title}” and its contents will be removed. Export a backup first if you may need it again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete page'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    _canvas.currentState?.finishStroke();
+    final workspace = _workspace!;
+    workspace.section.pages.removeWhere((item) => item.id == page.id);
+    _histories.remove(page.id);
+    if (workspace.section.pages.isEmpty) {
+      workspace.section.pages.add(NotePage());
+    }
+    _select(
+      workspace.notebook,
+      workspace.section,
+      workspace.section.pages.first,
+    );
+  }
+
+  Future<void> _media({bool camera = false}) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    // Capture the target page before opening the native picker.
+    final target = _workspace!.page;
+    try {
+      final isMobile = Platform.isAndroid || Platform.isIOS;
+      final bytes = isMobile
+          ? await (await ImagePicker().pickImage(
+              source: camera ? ImageSource.camera : ImageSource.gallery,
+              imageQuality: 90,
+            ))?.readAsBytes()
+          : await (await FilePicker.pickFile(type: FileType.image))
+                ?.readAsBytes();
+      if (!mounted || bytes == null) return;
+      if (bytes.length > 20 * 1024 * 1024) {
+        throw const FormatException('Choose an image smaller than 20 MB.');
+      }
+      if (_workspace!.page.id != target.id) {
+        throw StateError(
+          'The destination page changed. Please select it and try again.',
+        );
+      }
+      await _canvas.currentState!.addImage(bytes);
+    } catch (error) {
+      if (mounted) _message('Image could not be added: $error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _export() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      _canvas.currentState?.finishStroke();
+      await _flush();
+      final bytes = _store!.exportBackup(_workspace!);
+      final day = DateTime.now().toIso8601String().substring(0, 10);
+      final saved = await FilePicker.saveFile(
+        fileName: 'PoppysNotes-$day.poppys',
+        bytes: bytes,
+        mimeType: 'application/json',
+        dialogTitle: 'Export all notebooks',
+      );
+      if (mounted && saved != null) {
+        _message('Backup exported, including notes, ink and images.');
+      }
+    } catch (error) {
+      if (mounted) _message('Backup could not be exported: $error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _import() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: 'Import a Poppy’s Notes backup',
+      );
+      if (!mounted || file == null) return;
+      if (await file.length() > WorkspaceStore.maxBackupBytes) {
+        throw const FormatException(
+          'Backup is larger than the 64 MB import limit.',
+        );
+      }
+      final incoming = _store!.importBackup(await file.readAsBytes());
+      if (!mounted) return;
+      final accept = await showDialog<bool>(
+        context: _navigator.currentContext!,
+        builder: (context) => AlertDialog(
+          title: const Text('Import notebooks?'),
+          content: Text(
+            'Add ${incoming.notebooks.length} notebook(s) from this backup. Your existing notes will not be replaced.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Import'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || accept != true) return;
+      _workspace!.notebooks.addAll(incoming.notebooks);
+      _select(incoming.notebook, incoming.section, incoming.page);
+      await _flush();
+      if (mounted) _message('Notebooks imported. Existing notes were kept.');
+    } catch (error) {
+      if (mounted) _message('Backup could not be imported: $error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _message(String text) =>
+      _messenger.currentState?.showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> _toggleTheme() async {
+    setState(() => _dark = !_dark);
+    await _preferences?.setBool('notebook_pro.dark_mode', _dark);
   }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Notebook Pro',
+      navigatorKey: _navigator,
+      scaffoldMessengerKey: _messenger,
+      title: 'Poppy’s Notes',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xffee7657),
-          brightness: _darkMode ? Brightness.dark : Brightness.light,
-        ),
-        scaffoldBackgroundColor: _darkMode ? const Color(0xff171717) : const Color(0xfff5f1ea),
         useMaterial3: true,
-      ),
-      home: NotebookWorkspace(
-        darkMode: _darkMode,
-        onToggleDarkMode: _toggleDarkMode,
-      ),
-    );
-  }
-}
-
-class NotebookWorkspace extends StatefulWidget {
-  const NotebookWorkspace({super.key, required this.darkMode, required this.onToggleDarkMode});
-
-  final bool darkMode;
-  final VoidCallback onToggleDarkMode;
-
-  @override
-  State<NotebookWorkspace> createState() => _NotebookWorkspaceState();
-}
-
-enum PenType { ballpoint, marker, highlighter }
-
-enum EraserMode { off, partial, stroke }
-
-class InkStroke {
-  InkStroke({
-    required this.points,
-    required this.type,
-    required this.color,
-    required this.width,
-    required this.opacity,
-  });
-
-  final List<Offset> points;
-  final PenType type;
-  final Color color;
-  final double width;
-  final double opacity;
-
-  Map<String, dynamic> toJson() => <String, dynamic>{
-        'points': points.map((Offset point) => <String, double>{'x': point.dx, 'y': point.dy}).toList(),
-        'type': type.index,
-        'color': color.toARGB32(),
-        'width': width,
-        'opacity': opacity,
-      };
-
-  static InkStroke fromJson(Map<String, dynamic> json) {
-    final List<dynamic> rawPoints = (json['points'] as List<dynamic>? ?? <dynamic>[]);
-    return InkStroke(
-      points: rawPoints.map((dynamic point) {
-        final Map<String, dynamic> value = point as Map<String, dynamic>;
-        return Offset((value['x'] as num).toDouble(), (value['y'] as num).toDouble());
-      }).toList(),
-      type: PenType.values[(json['type'] as num?)?.toInt() ?? 0],
-      color: Color((json['color'] as num?)?.toInt() ?? 0xff263f52),
-      width: (json['width'] as num?)?.toDouble() ?? 2.4,
-      opacity: (json['opacity'] as num?)?.toDouble() ?? 0.95,
-    );
-  }
-}
-
-class NotebookPage {
-  NotebookPage({this.name = 'Page 1'});
-
-  String name;
-  File? photo;
-  List<InkStroke> inkStrokes = <InkStroke>[];
-  Offset photoOffset = const Offset(0.5, 0.48);
-  double photoScale = 0.72;
-  double photoAspectRatio = 1.48;
-  Offset canvasPan = Offset.zero;
-  double canvasZoom = 1;
-  double canvasRotation = 0;
-
-  Map<String, dynamic> toJson() => <String, dynamic>{
-        'name': name,
-        'photo': photo?.path,
-        'photoOffset': <String, double>{'x': photoOffset.dx, 'y': photoOffset.dy},
-        'photoScale': photoScale,
-        'photoAspectRatio': photoAspectRatio,
-        'canvasPan': <String, double>{'x': canvasPan.dx, 'y': canvasPan.dy},
-        'canvasZoom': canvasZoom,
-        'canvasRotation': canvasRotation,
-        'strokes': inkStrokes.map((InkStroke stroke) => stroke.toJson()).toList(),
-      };
-
-  static NotebookPage fromJson(Map<String, dynamic> json) {
-    final NotebookPage page = NotebookPage(name: json['name'] as String? ?? 'Page 1');
-    final Map<String, dynamic>? photoOffset = json['photoOffset'] as Map<String, dynamic>?;
-    final Map<String, dynamic>? canvasPan = json['canvasPan'] as Map<String, dynamic>?;
-    final String? photoPath = json['photo'] as String?;
-    page
-      ..photo = photoPath == null ? null : File(photoPath)
-      ..photoOffset = Offset(
-        (photoOffset?['x'] as num?)?.toDouble() ?? 0.5,
-        (photoOffset?['y'] as num?)?.toDouble() ?? 0.48,
-      )
-      ..photoScale = (json['photoScale'] as num?)?.toDouble() ?? 0.72
-      ..photoAspectRatio = (json['photoAspectRatio'] as num?)?.toDouble() ?? 1.48
-      ..canvasPan = Offset(
-        (canvasPan?['x'] as num?)?.toDouble() ?? 0,
-        (canvasPan?['y'] as num?)?.toDouble() ?? 0,
-      )
-      ..canvasZoom = (json['canvasZoom'] as num?)?.toDouble() ?? 1
-      ..canvasRotation = (json['canvasRotation'] as num?)?.toDouble() ?? 0
-      ..inkStrokes = ((json['strokes'] as List<dynamic>?) ?? <dynamic>[])
-          .map((dynamic stroke) => InkStroke.fromJson(stroke as Map<String, dynamic>))
-          .toList();
-    return page;
-  }
-}
-
-class RenameDialog extends StatefulWidget {
-  const RenameDialog({super.key, required this.title, required this.initialValue});
-
-  final String title;
-  final String initialValue;
-
-  @override
-  State<RenameDialog> createState() => _RenameDialogState();
-}
-
-class _RenameDialogState extends State<RenameDialog> {
-  late final TextEditingController _controller = TextEditingController(text: widget.initialValue);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        textCapitalization: TextCapitalization.sentences,
-        onSubmitted: (String value) => Navigator.pop(context, value.trim()),
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(context, _controller.text.trim()), child: const Text('Save')),
-      ],
-    );
-  }
-}
-
-class _NotebookWorkspaceState extends State<NotebookWorkspace> {
-  final ImagePicker _picker = ImagePicker();
-  static const String _storageKey = 'notebook_pro.workspace.v3';
-  final List<InkStroke> _inkStrokes = <InkStroke>[];
-  final List<String> _notebooks = <String>['Field Notes', 'Site Survey', 'Ideas'];
-  final Map<String, List<NotebookPage>> _pagesByNotebook = <String, List<NotebookPage>>{
-    'Field Notes': <NotebookPage>[NotebookPage()],
-    'Site Survey': <NotebookPage>[NotebookPage()],
-    'Ideas': <NotebookPage>[NotebookPage()],
-  };
-
-  File? _photo;
-  Uint8List? _photoBytes;
-  Offset _photoOffset = const Offset(0.5, 0.48);
-  double _photoScale = 0.72;
-  double _photoAspectRatio = 1.48;
-  Offset _canvasPan = Offset.zero;
-  double _canvasZoom = 1;
-  double _canvasRotation = 0;
-  bool _notebookOpen = true;
-  double _gestureStartZoom = 1;
-  double _gestureStartRotation = 0;
-  Offset _gestureStartPan = Offset.zero;
-  Offset _gestureLastFocal = Offset.zero;
-  String _currentNotebook = 'Field Notes';
-  int _currentPageIndex = 0;
-  bool _isPickingImage = false;
-  PenType _penType = PenType.ballpoint;
-  EraserMode _eraserMode = EraserMode.off;
-  Color _inkColor = const Color(0xff263f52);
-  SharedPreferences? _preferences;
-  late Future<void> _restoreFuture;
-
-  @override
-  void initState() {
-    super.initState();
-    _restoreFuture = _restoreWorkspace();
-  }
-
-  @override
-  void dispose() {
-    super.dispose();
-  }
-
-  NotebookPage get _activePage => _pagesByNotebook[_currentNotebook]![_currentPageIndex];
-
-  void _saveActivePage() {
-    final NotebookPage page = _activePage;
-    page
-      ..photo = _photo
-      ..inkStrokes = _inkStrokes
-      ..photoOffset = _photoOffset
-      ..photoScale = _photoScale
-      ..photoAspectRatio = _photoAspectRatio
-      ..canvasPan = _canvasPan
-      ..canvasZoom = _canvasZoom
-      ..canvasRotation = _canvasRotation;
-  }
-
-  Future<void> _restoreWorkspace() async {
-    final SharedPreferences preferences = await SharedPreferences.getInstance();
-    final String? rawWorkspace = preferences.getString(_storageKey);
-    if (!mounted) return;
-    _preferences = preferences;
-    if (rawWorkspace == null) return;
-
-    try {
-      final Map<String, dynamic> workspace = jsonDecode(rawWorkspace) as Map<String, dynamic>;
-      final List<dynamic> storedNotebooks = workspace['notebooks'] as List<dynamic>? ?? <dynamic>[];
-      final Map<String, dynamic> storedPages = workspace['pages'] as Map<String, dynamic>? ?? <String, dynamic>{};
-      final List<String> names = storedNotebooks.whereType<String>().toList();
-      if (names.isEmpty) return;
-      final Map<String, List<NotebookPage>> restoredPages = <String, List<NotebookPage>>{};
-      for (final String name in names) {
-        final List<dynamic> pages = storedPages[name] as List<dynamic>? ?? <dynamic>[];
-        restoredPages[name] = pages
-            .whereType<Map<String, dynamic>>()
-            .map(NotebookPage.fromJson)
-            .toList();
-        if (restoredPages[name]!.isEmpty) restoredPages[name]!.add(NotebookPage());
-      }
-      final String currentNotebook = names.contains(workspace['currentNotebook'])
-          ? workspace['currentNotebook'] as String
-          : names.first;
-      final int currentPage = (workspace['currentPage'] as num?)?.toInt() ?? 0;
-      setState(() {
-        _notebooks
-          ..clear()
-          ..addAll(names);
-        _pagesByNotebook
-          ..clear()
-          ..addAll(restoredPages);
-      });
-      _loadPage(currentNotebook, currentPage.clamp(0, restoredPages[currentNotebook]!.length - 1).toInt());
-    } catch (_) {
-      // Ignore invalid old data and retain the starter workspace.
-    }
-  }
-
-  Future<void> _persistWorkspace() async {
-    final SharedPreferences? preferences = _preferences;
-    if (preferences == null) return;
-    _saveActivePage();
-    final Map<String, dynamic> workspace = <String, dynamic>{
-      'notebooks': _notebooks,
-      'currentNotebook': _currentNotebook,
-      'currentPage': _currentPageIndex,
-      'pages': <String, dynamic>{
-        for (final String name in _notebooks)
-          name: _pagesByNotebook[name]!.map((NotebookPage page) => page.toJson()).toList(),
-      },
-    };
-    await preferences.setString(_storageKey, jsonEncode(workspace));
-  }
-
-  void _loadPage(String notebook, int pageIndex) {
-    final NotebookPage page = _pagesByNotebook[notebook]![pageIndex];
-    setState(() {
-      _currentNotebook = notebook;
-      _currentPageIndex = pageIndex;
-      _photo = page.photo;
-      _photoBytes = null;
-      _inkStrokes
-        ..clear()
-        ..addAll(page.inkStrokes);
-      _photoOffset = page.photoOffset;
-      _photoScale = page.photoScale;
-      _photoAspectRatio = page.photoAspectRatio;
-      _canvasPan = page.canvasPan;
-      _canvasZoom = page.canvasZoom;
-      _canvasRotation = page.canvasRotation;
-      _notebookOpen = true;
-    });
-  }
-
-  void _addPage() {
-    _saveActivePage();
-    setState(() {
-      final List<NotebookPage> pages = _pagesByNotebook[_currentNotebook]!;
-      pages.add(NotebookPage(name: 'Page ${pages.length + 1}'));
-      _currentPageIndex++;
-    });
-    _loadPage(_currentNotebook, _currentPageIndex);
-    _persistWorkspace();
-  }
-
-  Future<void> _pickImage(ImageSource source) async {
-    await _restoreFuture;
-    if (_isPickingImage) return;
-    setState(() => _isPickingImage = true);
-
-    String? imagePath;
-    Uint8List? imageBytes;
-    if (!kIsWeb && (Platform.isLinux || Platform.isMacOS || Platform.isWindows)) {
-      if (source == ImageSource.camera) {
-        if (mounted) {
-          setState(() => _isPickingImage = false);
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Camera capture is available on mobile devices.')));
-        }
-        return;
-      }
-      final PlatformFile? result = await FilePicker.pickFile(
-        type: FileType.image,
-      );
-      if (result != null && result.path != null) {
-        imagePath = result.path;
-        imageBytes = await result.readAsBytes();
-      }
-    } else {
-      final XFile? pickedFile = await _picker.pickImage(
-        source: source,
-        imageQuality: 92,
-      );
-      if (pickedFile != null) {
-        imagePath = pickedFile.path;
-        imageBytes = await pickedFile.readAsBytes();
-      }
-    }
-
-    if (!mounted) return;
-    setState(() {
-      _isPickingImage = false;
-      if (imagePath != null && imageBytes != null) {
-        _photo = File(imagePath);
-        _photoBytes = imageBytes;
-        _photoOffset = const Offset(0.5, 0.48);
-        _photoScale = 0.72;
-      }
-    });
-    if (imageBytes != null) {
-      try {
-        final ui.Codec codec = await ui.instantiateImageCodec(imageBytes);
-        final ui.FrameInfo frame = await codec.getNextFrame();
-        final double aspectRatio = frame.image.width / frame.image.height;
-        frame.image.dispose();
-        codec.dispose();
-        if (mounted) setState(() => _photoAspectRatio = aspectRatio);
-      } catch (_) {
-        // Keep the default ratio when image metadata cannot be read.
-      }
-    }
-    _persistWorkspace();
-  }
-
-  void _showImportMenu() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (BuildContext context) => SafeArea(
-        child: Wrap(
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from photos'),
-              onTap: () {
-                Navigator.pop(context);
-                _pickImage(ImageSource.gallery);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text('Take a photo'),
-              onTap: () {
-                Navigator.pop(context);
-                _pickImage(ImageSource.camera);
-              },
-            ),
-          ],
+        brightness: _dark ? Brightness.dark : Brightness.light,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xff7854ac),
+          brightness: _dark ? Brightness.dark : Brightness.light,
         ),
+        scaffoldBackgroundColor: _dark
+            ? const Color(0xff171717)
+            : const Color(0xfff5f1ea),
       ),
-    );
-  }
-
-  void _showEraserMenu() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (BuildContext context) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Eraser', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                children: [
-                  _eraserChoice(EraserMode.off, 'Pen'),
-                  _eraserChoice(EraserMode.partial, 'Partial'),
-                  _eraserChoice(EraserMode.stroke, 'Stroke'),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _eraserChoice(EraserMode mode, String label) {
-    return ChoiceChip(
-      label: Text(label),
-      selected: _eraserMode == mode,
-      onSelected: (_) {
-        setState(() => _eraserMode = mode);
-        Navigator.pop(context);
-      },
-    );
-  }
-
-  void _startStroke(Offset point, Size size, double pressure) {
-    final Size workspaceSize = _workspaceSize(size);
-    setState(() {
-      _inkStrokes.add(InkStroke(
-        points: <Offset>[_normalize(_canvasPointFromScreen(point, size), workspaceSize)],
-        type: _penType,
-        color: _inkColor,
-        width: _strokeWidth(pressure),
-        opacity: _strokeOpacity,
-      ));
-    });
-    _persistWorkspace();
-  }
-
-  void _extendStroke(Offset point, Size size) {
-    if (_inkStrokes.isEmpty) return;
-    final Size workspaceSize = _workspaceSize(size);
-    setState(() => _inkStrokes.last.points.add(_normalize(_canvasPointFromScreen(point, size), workspaceSize)));
-    _persistWorkspace();
-  }
-
-  void _eraseAt(Offset point, Size size) {
-    final Size workspaceSize = _workspaceSize(size);
-    final Offset scenePoint = _normalize(_canvasPointFromScreen(point, size), workspaceSize);
-    final double radius = 22 / math.min(size.width, size.height);
-    bool changed = false;
-
-    setState(() {
-      for (int strokeIndex = _inkStrokes.length - 1; strokeIndex >= 0; strokeIndex--) {
-        final InkStroke stroke = _inkStrokes[strokeIndex];
-        final bool hit = stroke.points.any((Offset inkPoint) => (inkPoint - scenePoint).distance <= radius);
-        if (!hit) continue;
-        changed = true;
-        if (_eraserMode == EraserMode.stroke) {
-          _inkStrokes.removeAt(strokeIndex);
-        } else {
-          stroke.points.removeWhere((Offset inkPoint) => (inkPoint - scenePoint).distance <= radius);
-          if (stroke.points.length < 2) _inkStrokes.removeAt(strokeIndex);
-        }
-      }
-    });
-    if (changed) _persistWorkspace();
-  }
-
-  double _strokeWidth(double pressure) {
-    final double base = switch (_penType) {
-      PenType.ballpoint => 2.4,
-      PenType.marker => 6,
-      PenType.highlighter => 16,
-    };
-    return base * (0.7 + pressure.clamp(0, 1) * 0.6);
-  }
-
-  double get _strokeOpacity => switch (_penType) {
-        PenType.ballpoint => 0.95,
-        PenType.marker => 0.82,
-        PenType.highlighter => 0.28,
-      };
-
-  void _resetView() {
-    setState(() {
-      _canvasPan = Offset.zero;
-      _canvasZoom = 1;
-      _canvasRotation = 0;
-    });
-    _persistWorkspace();
-  }
-
-  void _openNotebook(String name, {bool closeMenu = true}) {
-    _saveActivePage();
-    _loadPage(name, 0);
-    if (closeMenu) Navigator.pop(context);
-  }
-
-  void _createNotebook() {
-    final String name = 'Notebook ${_notebooks.length + 1}';
-    setState(() {
-      _notebooks.add(name);
-      _pagesByNotebook[name] = <NotebookPage>[NotebookPage()];
-      _currentNotebook = name;
-      _currentPageIndex = 0;
-      _notebookOpen = true;
-    });
-    _loadPage(name, 0);
-    _persistWorkspace();
-  }
-
-  Future<String?> _askForName(String title, String initialValue) async {
-    final String? result = await showDialog<String>(
-      context: context,
-      builder: (BuildContext context) => RenameDialog(title: title, initialValue: initialValue),
-    );
-    return result == null || result.isEmpty ? null : result;
-  }
-
-  Future<void> _renameNotebook(String oldName) async {
-    Navigator.pop(context);
-    await Future<void>.delayed(Duration.zero);
-    final String? newName = await _askForName('Rename notebook', oldName);
-    if (!mounted || newName == null || newName == oldName || _pagesByNotebook.containsKey(newName)) return;
-    _saveActivePage();
-    setState(() {
-      final int index = _notebooks.indexOf(oldName);
-      _notebooks[index] = newName;
-      _pagesByNotebook[newName] = _pagesByNotebook.remove(oldName)!;
-      if (_currentNotebook == oldName) _currentNotebook = newName;
-    });
-    _persistWorkspace();
-  }
-
-  Future<void> _renamePage() async {
-    Navigator.pop(context);
-    await Future<void>.delayed(Duration.zero);
-    final String? newName = await _askForName('Rename page', _activePage.name);
-    if (!mounted || newName == null || newName == _activePage.name) return;
-    setState(() => _activePage.name = newName);
-    _persistWorkspace();
-  }
-
-  void _showPageMenu() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (BuildContext context) => SafeArea(
-        child: Wrap(
-          children: [
-            const ListTile(title: Text('Pages', style: TextStyle(fontWeight: FontWeight.w700))),
-            for (int index = 0; index < _pagesByNotebook[_currentNotebook]!.length; index++)
-              ListTile(
-                leading: Icon(index == _currentPageIndex ? Icons.description : Icons.description_outlined),
-                title: Text(_pagesByNotebook[_currentNotebook]![index].name),
-                trailing: index == _currentPageIndex
-                    ? IconButton(onPressed: _renamePage, icon: const Icon(Icons.edit_outlined), tooltip: 'Rename page')
-                    : null,
-                onTap: () {
-                  Navigator.pop(context);
-                  _saveActivePage();
-                  _loadPage(_currentNotebook, index);
-                },
-              ),
-            ListTile(
-              leading: const Icon(Icons.note_add_outlined),
-              title: const Text('Add page'),
-              onTap: () {
-                Navigator.pop(context);
-                _addPage();
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showNotebookMenu() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (BuildContext context) => SafeArea(
-        child: Wrap(
-          children: [
-            const ListTile(title: Text('Your notebooks', style: TextStyle(fontWeight: FontWeight.w700))),
-            for (final String notebook in _notebooks)
-              ListTile(
-                leading: Icon(notebook == _currentNotebook ? Icons.book : Icons.book_outlined),
-                title: Text(notebook),
-                trailing: IconButton(
-                  onPressed: () => _renameNotebook(notebook),
-                  icon: const Icon(Icons.edit_outlined),
-                  tooltip: 'Rename notebook',
-                ),
-                onTap: () => _openNotebook(notebook),
-              ),
-            const Divider(),
-            ListTile(
-              leading: const Icon(Icons.add),
-              title: const Text('New notebook'),
-              onTap: () {
-                _createNotebook();
-                Navigator.pop(context);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.close),
-              title: const Text('Close notebook'),
-              onTap: () {
-                setState(() => _notebookOpen = false);
-                _persistWorkspace();
-                Navigator.pop(context);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Offset _normalize(Offset point, Size size) =>
-      Offset(point.dx / size.width, point.dy / size.height);
-
-  Offset _canvasPointFromScreen(Offset point, Size size) {
-    final Size workspaceSize = _workspaceSize(size);
-    final Offset viewportCenter = Offset(size.width / 2, size.height / 2);
-    final Offset workspaceCenter = Offset(workspaceSize.width / 2, workspaceSize.height / 2);
-    final Offset translated = point - viewportCenter - _canvasPan;
-    final double cosine = math.cos(-_canvasRotation);
-    final double sine = math.sin(-_canvasRotation);
-    final Offset unrotated = Offset(
-      translated.dx * cosine - translated.dy * sine,
-      translated.dx * sine + translated.dy * cosine,
-    );
-    return workspaceCenter + unrotated / _canvasZoom;
-  }
-
-  void _beginCanvasGesture(ScaleStartDetails details) {
-    _gestureStartZoom = _canvasZoom;
-    _gestureStartRotation = _canvasRotation;
-    _gestureStartPan = _canvasPan;
-    _gestureLastFocal = details.focalPoint;
-  }
-
-  void _updateCanvasGesture(ScaleUpdateDetails details) {
-    final Offset focalDelta = details.focalPoint - _gestureLastFocal;
-    _gestureLastFocal = details.focalPoint;
-    setState(() {
-      _canvasPan = _gestureStartPan + focalDelta;
-      _canvasZoom = (_gestureStartZoom * details.scale).clamp(0.35, 3.5);
-      _canvasRotation = _gestureStartRotation + details.rotation;
-    });
-  }
-
-  bool _isStylus(PointerEvent event) =>
-      event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus;
-
-  Size _workspaceSize(Size viewportSize) => Size(
-        viewportSize.width,
-        viewportSize.height,
-      );
-
-  @override
-  Widget build(BuildContext context) {
-    if (!_notebookOpen) return _buildClosedNotebookView();
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            _buildTopBar(),
-            Expanded(child: _buildCanvas()),
-            _buildToolBar(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildClosedNotebookView() {
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Icon(Icons.menu_book_outlined, size: 48),
-                  const SizedBox(height: 16),
-                  const Text('Poppy\'s Notes', textAlign: TextAlign.center, style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
-                  const Text('Open a notebook', textAlign: TextAlign.center),
-                  const SizedBox(height: 24),
-                  for (final String notebook in _notebooks)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: OutlinedButton.icon(
-                        onPressed: () => _openNotebook(notebook, closeMenu: false),
-                        icon: const Icon(Icons.book_outlined),
-                        label: Text(notebook),
+      home: Builder(
+        builder: (context) {
+          if (_error != null) {
+            return Scaffold(
+              appBar: AppBar(title: const Text('Poppy’s Notes')),
+              body: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.warning_amber_outlined, size: 48),
+                      const SizedBox(height: 16),
+                      Text(_error!),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: _load,
+                        child: const Text('Retry opening notes'),
                       ),
-                    ),
-                  const SizedBox(height: 6),
-                  FilledButton.icon(
-                    onPressed: _createNotebook,
-                    icon: const Icon(Icons.add),
-                    label: const Text('New notebook'),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTopBar() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
-      child: Row(
-        children: [
-          const Icon(Icons.menu_book_outlined, size: 25),
-          const SizedBox(width: 10),
-          Expanded(
-            child: InkWell(
-              onTap: _showNotebookMenu,
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('NOTEBOOK', style: TextStyle(fontSize: 11, letterSpacing: 1.5, fontWeight: FontWeight.w700)),
-                    Row(
-                      children: [
-                        Flexible(child: Text(_notebookOpen ? _currentNotebook : 'No notebook open', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis)),
-                        const Icon(Icons.expand_more, size: 19),
+            );
+          }
+          if (_workspace == null) {
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          }
+          final wide = MediaQuery.sizeOf(context).width >= 950;
+          return CallbackShortcuts(
+            bindings: {
+              const SingleActivator(
+                LogicalKeyboardKey.keyZ,
+                control: true,
+              ): () =>
+                  _undo(),
+              const SingleActivator(
+                LogicalKeyboardKey.keyY,
+                control: true,
+              ): () =>
+                  _undo(redo: true),
+              const SingleActivator(
+                LogicalKeyboardKey.keyZ,
+                control: true,
+                shift: true,
+              ): () =>
+                  _undo(redo: true),
+              const SingleActivator(
+                LogicalKeyboardKey.keyS,
+                control: true,
+              ): () =>
+                  unawaited(_flush()),
+            },
+            child: Focus(
+              autofocus: true,
+              child: Scaffold(
+                appBar: AppBar(
+                  title: const Text('Poppy’s Notes'),
+                  actions: [
+                    if (_busy)
+                      const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                    IconButton(
+                      onPressed: _toggleTheme,
+                      icon: Icon(
+                        _dark
+                            ? Icons.light_mode_outlined
+                            : Icons.dark_mode_outlined,
+                      ),
+                      tooltip: _dark ? 'Use light mode' : 'Use dark mode',
+                    ),
+                    PopupMenuButton<String>(
+                      tooltip: 'Notebook actions',
+                      onSelected: (value) {
+                        switch (value) {
+                          case 'backup':
+                            _export();
+                          case 'import':
+                            _import();
+                          case 'rename':
+                            _renameNotebook();
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'rename',
+                          child: Text('Rename notebook'),
+                        ),
+                        PopupMenuItem(
+                          value: 'backup',
+                          enabled: !_busy,
+                          child: const Text('Export all notebooks'),
+                        ),
+                        PopupMenuItem(
+                          value: 'import',
+                          enabled: !_busy,
+                          child: const Text('Import backup'),
+                        ),
                       ],
+                    ),
+                  ],
+                ),
+                drawer: wide
+                    ? null
+                    : Drawer(
+                        width: 340,
+                        child: SafeArea(
+                          child: _navigation(context, closeOnSelect: true),
+                        ),
+                      ),
+                body: Row(
+                  children: [
+                    if (wide) SizedBox(width: 300, child: _navigation(context)),
+                    if (wide) const VerticalDivider(width: 1),
+                    Expanded(
+                      child: Column(
+                        children: [
+                          if (_warnings.isNotEmpty)
+                            MaterialBanner(
+                              content: Text(_warnings.join('\n')),
+                              leading: const Icon(Icons.info_outline),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      setState(() => _warnings = []),
+                                  child: const Text('Dismiss'),
+                                ),
+                              ],
+                            ),
+                          if (_saveError != null)
+                            MaterialBanner(
+                              content: Text(_saveError!),
+                              leading: const Icon(Icons.error_outline),
+                              actions: [
+                                TextButton(
+                                  onPressed: _flush,
+                                  child: const Text('Retry save'),
+                                ),
+                              ],
+                            ),
+                          _pageHeader(context),
+                          _toolbar(context),
+                          Expanded(
+                            child: NoteCanvas(
+                              key: _canvas,
+                              page: _workspace!.page,
+                              tool: _tool,
+                              penType: _pen,
+                              inkColor: _ink,
+                              penWidth: _width,
+                              fontSize: _fontSize,
+                              bold: _bold,
+                              partialEraser: _partialEraser,
+                              darkMode: _dark,
+                              onBeforeEdit: _beforeEdit,
+                              onChanged: _changed,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
               ),
             ),
-          ),
-          IconButton(onPressed: () {}, icon: const Icon(Icons.undo_rounded), tooltip: 'Undo'),
-          IconButton(onPressed: () {}, icon: const Icon(Icons.redo_rounded), tooltip: 'Redo'),
-          IconButton(onPressed: _resetView, icon: const Icon(Icons.center_focus_strong), tooltip: 'Reset view'),
-          IconButton(
-            onPressed: widget.onToggleDarkMode,
-            icon: Icon(widget.darkMode ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
-            tooltip: widget.darkMode ? 'Use light mode' : 'Use dark mode',
-          ),
-          IconButton(onPressed: _showImportMenu, icon: const Icon(Icons.add_photo_alternate_outlined), tooltip: 'Add media'),
-        ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildCanvas() {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final Size size = Size(constraints.maxWidth, constraints.maxHeight);
-        final Size workspaceSize = _workspaceSize(size);
-        final double photoWidth = math.min(
-          size.width * _photoScale,
-          size.height * _photoScale * _photoAspectRatio,
-        );
-        return Listener(
-          behavior: HitTestBehavior.opaque,
-          onPointerDown: (PointerDownEvent event) {
-            if (_isStylus(event)) {
-              if (_eraserMode == EraserMode.off) {
-                _startStroke(event.localPosition, size, event.pressure);
-              } else {
-                _eraseAt(event.localPosition, size);
-              }
-            }
-          },
-          onPointerMove: (PointerMoveEvent event) {
-            if (_isStylus(event)) {
-              if (_eraserMode == EraserMode.off) {
-                _extendStroke(event.localPosition, size);
-              } else {
-                _eraseAt(event.localPosition, size);
-              }
-            }
-          },
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(18),
-            child: Stack(
-              fit: StackFit.expand,
+  Widget _pageHeader(BuildContext context) {
+    final workspace = _workspace!;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 12, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ColoredBox(color: widget.darkMode ? const Color(0xff171717) : const Color(0xfff5f1ea)),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  supportedDevices: const <PointerDeviceKind>{PointerDeviceKind.touch},
-                  onScaleStart: _beginCanvasGesture,
-                  onScaleUpdate: _updateCanvasGesture,
-                  child: Center(
-                    child: Transform(
-                      alignment: Alignment.center,
-                      transform: Matrix4.identity()
-                        ..translateByDouble(_canvasPan.dx, _canvasPan.dy, 0, 1)
-                        ..scaleByDouble(_canvasZoom, _canvasZoom, 1, 1)
-                        ..rotateZ(_canvasRotation),
-                      child: SizedBox(
-                        width: workspaceSize.width,
-                        height: workspaceSize.height,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            if (_photo != null)
-                              Positioned(
-                                left: _photoOffset.dx * workspaceSize.width - photoWidth / 2,
-                                top: _photoOffset.dy * workspaceSize.height - photoWidth / _photoAspectRatio / 2,
-                                width: photoWidth,
-                                height: photoWidth / _photoAspectRatio,
-                                child: _photoBytes == null
-                                    ? Image.file(_photo!, fit: BoxFit.contain)
-                                    : Image.memory(_photoBytes!, fit: BoxFit.contain, gaplessPlayback: true),
-                              ),
-                            CustomPaint(painter: InkPainter(strokes: _inkStrokes, zoom: _canvasZoom)),
-                          ],
-                        ),
-                      ),
+                Text(
+                  '${workspace.notebook.name} / ${workspace.section.name}',
+                  style: Theme.of(context).textTheme.labelMedium,
+                ),
+                InkWell(
+                  onTap: () => _renamePage(workspace.page),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Text(
+                      workspace.page.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleLarge,
                     ),
                   ),
                 ),
-                if (_photo == null && _notebookOpen)
-                  const IgnorePointer(
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.add_photo_alternate_outlined, size: 42, color: Color(0xff9b9288)),
-                          SizedBox(height: 12),
-                          Text('Add a photo to start a page', style: TextStyle(color: Color(0xff716960), fontSize: 16)),
-                          SizedBox(height: 5),
-                          Text('Your stylus ink will stay on top', style: TextStyle(color: Color(0xff9b9288))),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (!_notebookOpen)
-                  const Center(child: Text('Notebook closed', style: TextStyle(fontSize: 17, color: Color(0xff716960)))),
               ],
             ),
           ),
-        );
-      },
-    );
-  }
-
-  Widget _buildToolBar() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 8, 18, 14),
-      child: Row(
-        children: [
-          IconButton(
-            onPressed: _showPenMenu,
-            icon: Icon(_penIcon, color: _inkColor),
-            tooltip: 'Pen settings',
-          ),
-          IconButton(
-            onPressed: _showEraserMenu,
-            icon: Icon(Icons.auto_fix_normal_outlined, color: _eraserMode == EraserMode.off ? null : const Color(0xffee7657)),
-            tooltip: 'Eraser',
-          ),
-          InkWell(
-            onTap: _showPageMenu,
-            borderRadius: BorderRadius.circular(6),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-              child: Text(_activePage.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+          Tooltip(
+            message: _saveError != null
+                ? 'Save failed'
+                : _writes > 0 || _savedRevision != _revision
+                ? 'Saving on this device'
+                : 'Stored locally on this device',
+            child: Icon(
+              _saveError != null
+                  ? Icons.cloud_off
+                  : _writes > 0 || _savedRevision != _revision
+                  ? Icons.sync
+                  : Icons.offline_pin_outlined,
+              size: 18,
             ),
           ),
-          IconButton(onPressed: _addPage, icon: const Icon(Icons.note_add_outlined), tooltip: 'Add page'),
-          const Spacer(),
-          if (_isPickingImage)
-            const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
-          else
-            FilledButton.icon(
-              onPressed: _showImportMenu,
-              icon: const Icon(Icons.add, size: 18),
-              label: const Text('Media'),
-            ),
+          IconButton(
+            onPressed: _history.canUndo ? () => _undo() : null,
+            icon: const Icon(Icons.undo),
+            tooltip: 'Undo',
+          ),
+          IconButton(
+            onPressed: _history.canRedo ? () => _undo(redo: true) : null,
+            icon: const Icon(Icons.redo),
+            tooltip: 'Redo',
+          ),
         ],
       ),
     );
   }
 
-  IconData get _penIcon => switch (_penType) {
-        PenType.ballpoint => Icons.edit,
-        PenType.marker => Icons.brush,
-        PenType.highlighter => Icons.highlight,
-      };
-
-  void _showPenMenu() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (BuildContext context) => StatefulBuilder(
-        builder: (BuildContext context, StateSetter setSheetState) => Padding(
-          padding: EdgeInsets.fromLTRB(20, 4, 20, 24 + MediaQuery.viewPaddingOf(context).bottom),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Pen settings', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                children: [
-                  for (final PenType type in PenType.values)
-                    ChoiceChip(
-                      label: Text(_penLabel(type)),
-                      avatar: Icon(_penIconFor(type), size: 17),
-                      selected: _penType == type,
-                      onSelected: (_) {
-                        setState(() {
-                          _penType = type;
-                          _eraserMode = EraserMode.off;
-                        });
-                        setSheetState(() {});
-                      },
+  Widget _toolbar(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: Theme.of(context).dividerColor),
+        ),
+      ),
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 6,
+        runSpacing: 4,
+        children: [
+          for (final value in CanvasTool.values)
+            ChoiceChip(
+              label: Text(value.label),
+              avatar: Icon(value.icon, size: 17),
+              selected: _tool == value,
+              onSelected: (_) {
+                _canvas.currentState?.finishStroke();
+                setState(() => _tool = value);
+              },
+            ),
+          if (_tool == CanvasTool.text) ...[
+            IconButton(
+              onPressed: () => _canvas.currentState?.addText(),
+              icon: const Icon(Icons.add_comment_outlined),
+              tooltip: 'Add text box',
+            ),
+            DropdownButton<double>(
+              value: _fontSize,
+              items: [18.0, 24.0, 32.0, 40.0]
+                  .map(
+                    (size) => DropdownMenuItem(
+                      value: size,
+                      child: Text('${size.toInt()} pt'),
                     ),
-                ],
+                  )
+                  .toList(),
+              onChanged: (size) => setState(() => _fontSize = size!),
+            ),
+            IconButton(
+              isSelected: _bold,
+              onPressed: () => setState(() => _bold = !_bold),
+              icon: const Icon(Icons.format_bold),
+              tooltip: 'Bold for new text',
+            ),
+          ],
+          if (_tool == CanvasTool.draw) ...[
+            DropdownButton<String>(
+              value: _pen,
+              items: ['ballpoint', 'marker', 'highlighter']
+                  .map((pen) => DropdownMenuItem(value: pen, child: Text(pen)))
+                  .toList(),
+              onChanged: (pen) => setState(() {
+                _pen = pen!;
+                _width = pen == 'highlighter'
+                    ? 24
+                    : pen == 'marker'
+                    ? 8
+                    : 3;
+              }),
+            ),
+            for (final color in _inkColors)
+              IconButton(
+                onPressed: () => setState(() => _ink = color),
+                tooltip: 'Ink ${color.toRadixString(16)}',
+                icon: Icon(
+                  _ink == color ? Icons.check_circle : Icons.circle,
+                  color: Color(color),
+                  size: 22,
+                ),
               ),
-              const SizedBox(height: 18),
-              const Text('Ink color', style: TextStyle(fontWeight: FontWeight.w600)),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 13,
-                children: [
-                  for (final Color color in _inkColors)
-                    InkWell(
-                      onTap: () {
-                        setState(() => _inkColor = color);
-                        setSheetState(() {});
+            SizedBox(
+              width: 100,
+              child: Slider(
+                value: _width,
+                min: 1,
+                max: 32,
+                label: _width.round().toString(),
+                onChanged: (value) => setState(() => _width = value),
+              ),
+            ),
+          ],
+          if (_tool == CanvasTool.eraser)
+            FilterChip(
+              label: const Text('Partial eraser'),
+              selected: _partialEraser,
+              onSelected: (value) => setState(() => _partialEraser = value),
+            ),
+          PopupMenuButton<String>(
+            tooltip: 'Add media',
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            onSelected: (value) => _media(camera: value == 'camera'),
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'image',
+                enabled: !_busy,
+                child: const Text('Choose image'),
+              ),
+              if (Platform.isAndroid || Platform.isIOS)
+                PopupMenuItem(
+                  value: 'camera',
+                  enabled: !_busy,
+                  child: const Text('Take a photo'),
+                ),
+            ],
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Page background',
+            icon: const Icon(Icons.grid_on_outlined),
+            onSelected: (value) {
+              _beforeEdit();
+              _workspace!.page.background = value;
+              _changed();
+            },
+            itemBuilder: (_) => [
+              for (final name in ['plain', 'ruled', 'grid'])
+                PopupMenuItem(value: name, child: Text(name)),
+            ],
+          ),
+          IconButton(
+            onPressed: () => _canvas.currentState?.zoomBy(0.8),
+            icon: const Icon(Icons.zoom_out),
+            tooltip: 'Zoom out',
+          ),
+          IconButton(
+            onPressed: () => _canvas.currentState?.zoomBy(1.25),
+            icon: const Icon(Icons.zoom_in),
+            tooltip: 'Zoom in',
+          ),
+          IconButton(
+            onPressed: () => _canvas.currentState?.resetView(),
+            icon: const Icon(Icons.center_focus_strong),
+            tooltip: 'Reset view',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navigation(BuildContext context, {bool closeOnSelect = false}) {
+    final workspace = _workspace!;
+    void select(Notebook notebook, NoteSection section, NotePage page) {
+      _select(notebook, section, page);
+      if (closeOnSelect) Navigator.pop(context);
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: TextField(
+            controller: _search,
+            decoration: InputDecoration(
+              hintText: 'Search all notes',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      onPressed: () {
+                        _search.clear();
+                        setState(() => _query = '');
                       },
-                      borderRadius: BorderRadius.circular(20),
-                      child: CircleAvatar(
-                        radius: 18,
-                        backgroundColor: color,
-                        child: _inkColor == color ? const Icon(Icons.check, color: Colors.white, size: 18) : null,
-                      ),
+                      icon: const Icon(Icons.close),
                     ),
-                ],
+            ),
+            onChanged: (value) =>
+                setState(() => _query = value.trim().toLowerCase()),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: DropdownButton<String>(
+                  isExpanded: true,
+                  value: workspace.notebook.id,
+                  items: workspace.notebooks
+                      .map(
+                        (notebook) => DropdownMenuItem(
+                          value: notebook.id,
+                          child: Text(
+                            notebook.name,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (id) {
+                    final notebook = workspace.notebooks.firstWhere(
+                      (item) => item.id == id,
+                    );
+                    select(
+                      notebook,
+                      notebook.sections.first,
+                      notebook.sections.first.pages.first,
+                    );
+                  },
+                ),
+              ),
+              IconButton(
+                onPressed: _addNotebook,
+                icon: const Icon(Icons.create_new_folder_outlined),
+                tooltip: 'New notebook',
               ),
             ],
           ),
         ),
-      ),
+        if (_query.isNotEmpty)
+          Expanded(child: _searchResults(select))
+        else ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'SECTIONS',
+                    style: TextStyle(fontSize: 11, letterSpacing: 1.5),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _addSection,
+                  icon: const Icon(Icons.add),
+                  tooltip: 'New section',
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 150,
+            child: ListView(
+              children: [
+                for (final section in workspace.notebook.sections)
+                  ListTile(
+                    dense: true,
+                    selected: section.id == workspace.section.id,
+                    leading: Icon(
+                      Icons.tab,
+                      color: Color(section.color),
+                      size: 21,
+                    ),
+                    title: Text(
+                      section.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: IconButton(
+                      onPressed: () => _renameSection(section),
+                      icon: const Icon(Icons.edit_outlined, size: 17),
+                      tooltip: 'Rename section',
+                    ),
+                    onTap: () => select(
+                      workspace.notebook,
+                      section,
+                      section.pages.first,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'PAGES',
+                    style: TextStyle(fontSize: 11, letterSpacing: 1.5),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _addPage,
+                  icon: const Icon(Icons.note_add_outlined),
+                  tooltip: 'Add page',
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              children: [
+                for (final page in workspace.section.pages)
+                  ListTile(
+                    selected: page.id == workspace.page.id,
+                    leading: const Icon(Icons.description_outlined, size: 20),
+                    title: Text(
+                      page.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: page.texts.isEmpty
+                        ? null
+                        : Text(
+                            page.texts.map((text) => text.text).join(' '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                    onTap: () =>
+                        select(workspace.notebook, workspace.section, page),
+                    trailing: PopupMenuButton<String>(
+                      tooltip: 'Page actions',
+                      onSelected: (value) {
+                        switch (value) {
+                          case 'rename':
+                            _renamePage(page);
+                          case 'copy':
+                            _duplicatePage(page);
+                          case 'delete':
+                            _deletePage(page);
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'rename',
+                          child: Text('Rename page'),
+                        ),
+                        PopupMenuItem(
+                          value: 'copy',
+                          child: Text('Duplicate page'),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete',
+                          child: Text('Delete page'),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+        const Padding(
+          padding: EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Icon(Icons.lock_outline, size: 15),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Offline • stored on this device',
+                  style: TextStyle(fontSize: 12),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
-  static const List<Color> _inkColors = <Color>[
-    Color(0xff263f52),
-    Color(0xff202020),
-    Color(0xffb64242),
-    Color(0xff2e6b56),
-    Color(0xff82602e),
-  ];
-
-  String _penLabel(PenType type) => switch (type) {
-        PenType.ballpoint => 'Ballpoint',
-        PenType.marker => 'Marker',
-        PenType.highlighter => 'Highlighter',
-      };
-
-  IconData _penIconFor(PenType type) => switch (type) {
-        PenType.ballpoint => Icons.edit,
-        PenType.marker => Icons.brush,
-        PenType.highlighter => Icons.highlight,
-      };
-
-}
-
-class InkPainter extends CustomPainter {
-  const InkPainter({required this.strokes, required this.zoom});
-
-  final List<InkStroke> strokes;
-  final double zoom;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    for (final InkStroke stroke in strokes) {
-      if (stroke.points.isEmpty) continue;
-      final Paint inkPaint = Paint()
-        ..color = stroke.color.withValues(alpha: stroke.opacity)
-        ..strokeWidth = stroke.width / zoom
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
-        ..style = PaintingStyle.stroke;
-      final Path path = Path()..moveTo(stroke.points.first.dx * size.width, stroke.points.first.dy * size.height);
-      for (final Offset point in stroke.points.skip(1)) {
-        path.lineTo(point.dx * size.width, point.dy * size.height);
+  Widget _searchResults(void Function(Notebook, NoteSection, NotePage) select) {
+    final results = <Widget>[];
+    for (final notebook in _workspace!.notebooks) {
+      for (final section in notebook.sections) {
+        for (final page in section.pages) {
+          if ('${page.title} ${page.texts.map((text) => text.text).join(' ')}'
+              .toLowerCase()
+              .contains(_query)) {
+            results.add(
+              ListTile(
+                leading: const Icon(Icons.search),
+                title: Text(page.title),
+                subtitle: Text('${notebook.name} / ${section.name}'),
+                onTap: () => select(notebook, section, page),
+              ),
+            );
+          }
+        }
       }
-      canvas.drawPath(path, inkPaint);
     }
+    return results.isEmpty
+        ? const Center(child: Text('No matching pages'))
+        : ListView(children: results);
   }
 
-  @override
-  bool shouldRepaint(covariant InkPainter oldDelegate) => true;
+  static const _sectionColors = [
+    0xff7854ac,
+    0xff2e6b56,
+    0xffb64242,
+    0xff82602e,
+    0xff267da0,
+  ];
+  static const _inkColors = [
+    0xff263f52,
+    0xff202020,
+    0xffb64242,
+    0xff2e6b56,
+    0xff7854ac,
+  ];
 }
