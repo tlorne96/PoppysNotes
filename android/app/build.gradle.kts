@@ -14,6 +14,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.example.notebook_pro"
@@ -51,6 +55,20 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("org.mockito:mockito-core:5.14.2")
+}
+
+// Gradle's --offline flag alone does not control Robolectric's runtime resolver.
+// Forward optional offline settings only to JVM tests, never shipping variants.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    for (key in listOf("robolectric.offline", "robolectric.dependency.dir")) {
+        System.getProperty(key)?.let { value -> systemProperty(key, value) }
+    }
 }
 
 // A successful Dart build alone does not prove native plugins were registered.
