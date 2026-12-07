@@ -12,7 +12,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/notebook.dart';
+import 'services/app_update_service.dart';
 import 'services/workspace_store.dart';
+import 'widgets/app_update_dialog.dart';
 import 'widgets/note_canvas.dart';
 
 void main() {
@@ -21,8 +23,9 @@ void main() {
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key, this.store});
+  const MyApp({super.key, this.store, this.updates});
   final WorkspaceStore? store;
+  final UpdateClient? updates;
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -55,9 +58,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   bool _partialEraser = false;
   String _query = '';
 
+  late final UpdateClient _updates;
+  Timer? _updateTimer;
+  DateTime? _lastUpdateAttempt;
+  bool _automaticUpdates = true;
+  bool _appActive = true;
+  bool _updateCheckRunning = false;
+  bool _updateDialogOpen = false;
+  AppUpdate? _pendingUpdate;
+  String? _announcedUpdate;
+
   @override
   void initState() {
     super.initState();
+    _updates = widget.updates ?? GitHubUpdateClient();
     WidgetsBinding.instance.addObserver(this);
     _load();
   }
@@ -75,6 +89,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           );
       final result = await store.load();
       if (!mounted) return;
+      var automaticUpdates = true;
+      DateTime? lastAttempt;
+      try {
+        automaticUpdates =
+            preferences.getBool('notebook_pro.auto_updates') ?? true;
+        final stamp = preferences.getInt('notebook_pro.update_last_attempt_ms');
+        if (stamp != null &&
+            stamp >= 0 &&
+            stamp <= DateTime.now().millisecondsSinceEpoch) {
+          lastAttempt = DateTime.fromMillisecondsSinceEpoch(stamp);
+        }
+      } catch (_) {
+        // An update preference must never prevent opening existing notebooks.
+      }
       setState(() {
         _preferences = preferences;
         _store = store;
@@ -82,7 +110,10 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         _warnings = result.warnings;
         _dark = preferences.getBool('notebook_pro.dark_mode') ?? false;
         _error = null;
+        _automaticUpdates = automaticUpdates;
+        _lastUpdateAttempt = lastAttempt;
       });
+      _scheduleUpdateCheck();
     } catch (error) {
       if (mounted) {
         setState(
@@ -102,6 +133,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   void _inkActivityChanged(bool active) {
     _saveTimer?.cancel();
     if (!active && _savedRevision != _revision) _scheduleSave();
+    if (!active && _pendingUpdate != null) _scheduleUpdateCheck();
   }
 
   void _scheduleSave() {
@@ -158,9 +190,13 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appActive = state == AppLifecycleState.resumed;
     if (state != AppLifecycleState.resumed) {
+      _updateTimer?.cancel();
       _canvas.currentState?.finishStroke();
       unawaited(_flush());
+    } else {
+      _scheduleUpdateCheck();
     }
   }
 
@@ -168,12 +204,157 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
+    _updateTimer?.cancel();
+    _updates.dispose();
     // File writes are queued by the store; do not cancel the final snapshot.
     if (_workspace != null && _store != null && _savedRevision != _revision) {
       unawaited(_store!.save(_workspace!).catchError((Object _) {}));
     }
     _search.dispose();
     super.dispose();
+  }
+
+  void _scheduleUpdateCheck([Duration delay = const Duration(seconds: 6)]) {
+    _updateTimer?.cancel();
+    if (!mounted ||
+        !_updates.isSupported ||
+        !_automaticUpdates ||
+        !_appActive ||
+        _workspace == null ||
+        _updateDialogOpen) {
+      return;
+    }
+    _updateTimer = Timer(delay, () {
+      if (_pendingUpdate != null) {
+        _announcePendingUpdate();
+      } else {
+        unawaited(_checkAutomaticUpdate());
+      }
+    });
+  }
+
+  Future<void> _checkAutomaticUpdate() async {
+    if (!mounted ||
+        !_automaticUpdates ||
+        !_appActive ||
+        _updateCheckRunning ||
+        _updateDialogOpen ||
+        !_updates.isSupported ||
+        _workspace == null) {
+      return;
+    }
+    final elapsed = _lastUpdateAttempt == null
+        ? const Duration(days: 2)
+        : DateTime.now().difference(_lastUpdateAttempt!);
+    if (elapsed < const Duration(days: 1)) {
+      _scheduleUpdateCheck(const Duration(days: 1) - elapsed);
+      return;
+    }
+    if ((_canvas.currentState?.isInking ?? false) ||
+        _busy ||
+        _writes > 0 ||
+        _savedRevision != _revision) {
+      _scheduleUpdateCheck(const Duration(seconds: 20));
+      return;
+    }
+    _updateCheckRunning = true;
+    _lastUpdateAttempt = DateTime.now();
+    try {
+      try {
+        await _preferences?.setInt(
+          'notebook_pro.update_last_attempt_ms',
+          _lastUpdateAttempt!.millisecondsSinceEpoch,
+        );
+      } catch (_) {
+        // Memory still rate-limits attempts if preference persistence fails.
+      }
+      final update = await _updates.check();
+      if (!mounted || !_automaticUpdates) return;
+      if (update != null) {
+        _pendingUpdate = update;
+        _announcePendingUpdate();
+      }
+    } catch (_) {
+      // Offline/rate-limited checks are quiet. Manual checks show useful errors.
+    } finally {
+      _updateCheckRunning = false;
+      if (mounted && _pendingUpdate == null) {
+        _scheduleUpdateCheck(const Duration(days: 1));
+      }
+    }
+  }
+
+  void _announcePendingUpdate() {
+    final update = _pendingUpdate;
+    if (update == null || !mounted) return;
+    if (!_appActive || _updateDialogOpen) return;
+    if ((_canvas.currentState?.isInking ?? false) ||
+        _busy ||
+        _writes > 0 ||
+        _savedRevision != _revision) {
+      _scheduleUpdateCheck(const Duration(seconds: 20));
+      return;
+    }
+    _pendingUpdate = null;
+    if (_announcedUpdate == update.tag) return;
+    _announcedUpdate = update.tag;
+    _messenger.currentState?.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Poppy’s Notes ${update.version} is available${update.prerelease ? ' (preview)' : ''}.',
+        ),
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(
+          label: 'View update',
+          onPressed: () => unawaited(_openUpdateDialog(initial: update)),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _setAutomaticUpdates(bool enabled) async {
+    final preferences = _preferences;
+    if (preferences == null ||
+        !await preferences.setBool('notebook_pro.auto_updates', enabled)) {
+      throw StateError('Update preference could not be saved.');
+    }
+    if (!mounted) return;
+    setState(() => _automaticUpdates = enabled);
+    if (enabled) {
+      _scheduleUpdateCheck();
+    } else {
+      _updateTimer?.cancel();
+      _pendingUpdate = null;
+    }
+  }
+
+  Future<bool> _prepareUpdateInstall() async {
+    if (_busy || _workspace == null) return false;
+    _canvas.currentState?.finishStroke();
+    await _flush();
+    return mounted && _savedRevision == _revision && _writes == 0;
+  }
+
+  Future<void> _openUpdateDialog({AppUpdate? initial}) async {
+    if (_updateDialogOpen || _busy || !mounted) return;
+    _updateDialogOpen = true;
+    _updateTimer?.cancel();
+    try {
+      await showDialog<void>(
+        context: _navigator.currentContext!,
+        barrierDismissible: false,
+        builder: (context) => AppUpdateDialog(
+          updates: _updates,
+          automaticChecks: _automaticUpdates,
+          onAutomaticChecksChanged: _setAutomaticUpdates,
+          beforeInstall: _prepareUpdateInstall,
+          initialUpdate: initial,
+        ),
+      );
+    } finally {
+      _updateDialogOpen = false;
+      if (mounted) _scheduleUpdateCheck();
+    }
   }
 
   void _undo({bool redo = false}) {
@@ -554,6 +735,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                             _import();
                           case 'rename':
                             _renameNotebook();
+                          case 'updates':
+                            unawaited(_openUpdateDialog());
                         }
                       },
                       itemBuilder: (_) => [
@@ -570,6 +753,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                           value: 'import',
                           enabled: !_busy,
                           child: const Text('Import backup'),
+                        ),
+                        const PopupMenuDivider(),
+                        PopupMenuItem(
+                          value: 'updates',
+                          enabled: !_busy,
+                          child: const Text('Check for updates'),
                         ),
                       ],
                     ),

@@ -10,7 +10,11 @@ try {
         'Lcom/github/dart_lang/jni/JniPlugin;',
         'Lcom/github/dart_lang/jni_flutter/JniFlutterPlugin;',
         'Lio/flutter/plugins/imagepicker/ImagePickerPlugin;',
-        'Lcom/mr/flutter/plugin/filepicker/FilePickerPlugin;'
+        'Lcom/mr/flutter/plugin/filepicker/FilePickerPlugin;',
+        'Lcom/example/notebook_pro/AndroidUpdateChannel;',
+        'Lcom/example/notebook_pro/ApkUpdateValidator;',
+        'Lcom/example/notebook_pro/UpdateFileProvider;',
+        'Lcom/example/notebook_pro/VerifiedApkReaderKt;'
     )
     $found = @{}
     foreach ($entry in $archive.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' }) {
@@ -31,6 +35,6 @@ try {
         if ($libraries -notcontains $required) { throw "Required native library missing: $required" }
     }
     if ($libraries | Where-Object { $_ -notmatch '^lib/arm64-v8a/' }) { throw 'Expected an ARM64-only APK.' }
-    Write-Output 'PASS: compiled Android plugin registrant, required plugin classes, and ARM64 runtime/JNI libraries are present.'
+    Write-Output 'PASS: compiled Android plugin registrant, required plugins, updater validation/provider classes, and ARM64 runtime/JNI libraries are present.'
 } finally { $archive.Dispose() }
 Write-Output ('SHA256: ' + (Get-FileHash -LiteralPath $resolved -Algorithm SHA256).Hash.ToLower())
