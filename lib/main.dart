@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 // Retain the SDK facade for compatibility with the original Flutter project.
@@ -96,13 +97,14 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       _histories.putIfAbsent(_workspace!.page.id, PageHistory.new);
 
   void _beforeEdit() => _history.recordBefore(_workspace!.page);
+  void _beforeInk() => _history.recordBeforeInkAppend(_workspace!.page);
 
-  void _changed() {
-    if (!mounted) return;
-    setState(() {
-      _revision++;
-      _saveError = null;
-    });
+  void _inkActivityChanged(bool active) {
+    _saveTimer?.cancel();
+    if (!active && _savedRevision != _revision) _scheduleSave();
+  }
+
+  void _scheduleSave() {
     _saveTimer?.cancel();
     _saveTimer = Timer(
       const Duration(milliseconds: 450),
@@ -110,11 +112,26 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     );
   }
 
+  void _changed() {
+    if (!mounted) return;
+    setState(() {
+      _revision++;
+      _saveError = null;
+    });
+    _scheduleSave();
+  }
+
   Future<void> _flush() async {
     _saveTimer?.cancel();
     final workspace = _workspace;
     final store = _store;
     if (workspace == null || store == null || _savedRevision == _revision) {
+      return;
+    }
+    // JSON capture/validation must not steal a frame from an active pen stroke.
+    // A new stroke also cancels the idle timer; lifecycle flushing finishes ink.
+    if (_canvas.currentState?.isInking ?? false) {
+      _scheduleSave();
       return;
     }
     final revision = _revision;
@@ -612,6 +629,10 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                               darkMode: _dark,
                               onBeforeEdit: _beforeEdit,
                               onChanged: _changed,
+                              onBeforeInk: _beforeInk,
+                              onInkActivityChanged: _inkActivityChanged,
+                              onToolRequested: (tool) =>
+                                  setState(() => _tool = tool),
                             ),
                           ),
                         ],
@@ -718,7 +739,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             ),
             DropdownButton<double>(
               value: _fontSize,
-              items: [18.0, 24.0, 32.0, 40.0]
+              items: [8.0, 10.0, 12.0, 18.0, 24.0, 32.0, 40.0]
                   .map(
                     (size) => DropdownMenuItem(
                       value: size,
@@ -763,12 +784,24 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             SizedBox(
               width: 100,
               child: Slider(
-                value: _width,
-                min: 1,
-                max: 32,
-                label: _width.round().toString(),
-                onChanged: (value) => setState(() => _width = value),
+                value: math.log(_width / 0.1) / math.log(320),
+                label: '${_width.toStringAsFixed(2)} page units',
+                onChanged: (value) =>
+                    setState(() => _width = 0.1 * math.pow(320, value)),
               ),
+            ),
+            Text(
+              _width < 1
+                  ? _width.toStringAsFixed(2)
+                  : _width.toStringAsFixed(1),
+            ),
+            ActionChip(
+              tooltip: 'Set a 0.25-unit nib, then zoom in for tiny handwriting',
+              label: const Text('Fine nib'),
+              onPressed: () => setState(() {
+                _pen = 'ballpoint';
+                _width = 0.25;
+              }),
             ),
           ],
           if (_tool == CanvasTool.eraser)
@@ -819,9 +852,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             tooltip: 'Zoom in',
           ),
           IconButton(
-            onPressed: () => _canvas.currentState?.resetView(),
-            icon: const Icon(Icons.center_focus_strong),
-            tooltip: 'Reset view',
+            onPressed: () => _canvas.currentState?.fitContent(),
+            icon: const Icon(Icons.fit_screen),
+            tooltip: 'Fit all notes',
           ),
         ],
       ),

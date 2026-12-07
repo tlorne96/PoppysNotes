@@ -1,13 +1,17 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 // Retain the SDK facade for compatibility with the original Flutter project.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../models/notebook.dart';
+import '../models/canvas_transform.dart';
+import '../models/ink_geometry.dart';
+import 'ink_render_cache.dart';
+import 'note_image_editor.dart';
 
 enum CanvasTool {
   text('Text', Icons.text_fields),
@@ -34,6 +38,9 @@ class NoteCanvas extends StatefulWidget {
     required this.darkMode,
     required this.onBeforeEdit,
     required this.onChanged,
+    this.onBeforeInk,
+    this.onInkActivityChanged,
+    this.onToolRequested,
   });
   final NotePage page;
   final CanvasTool tool;
@@ -46,6 +53,9 @@ class NoteCanvas extends StatefulWidget {
   final bool darkMode;
   final VoidCallback onBeforeEdit;
   final VoidCallback onChanged;
+  final VoidCallback? onBeforeInk;
+  final ValueChanged<bool>? onInkActivityChanged;
+  final ValueChanged<CanvasTool>? onToolRequested;
 
   @override
   State<NoteCanvas> createState() => NoteCanvasState();
@@ -53,8 +63,26 @@ class NoteCanvas extends StatefulWidget {
 
 class NoteCanvasState extends State<NoteCanvas> {
   Size _viewport = Size.zero;
-  double _scale = 0.6;
-  Offset _offset = const Offset(12, 12);
+  CanvasTransform _view = CanvasTransform(
+    scale: 0.6,
+    offset: const Offset(12, 12),
+  );
+  final _pageViews = <String, CanvasTransform>{};
+  final _viewControls = GlobalKey();
+  final _inkRepaint = ValueNotifier<int>(0);
+  final _inkCache = InkRenderCache();
+  List<List<InkDrawing>> _inkBatches = [];
+  List<InkStroke> _batchedStrokes = [];
+  bool get isInking => _inkPointer != null;
+  int canvasBuildCount = 0;
+  int completedInkPaintCount = 0;
+  int liveInkPaintCount = 0;
+  int get compiledInkSegments => _inkCache.compiledSegmentCount;
+  double get _scale => _view.scale;
+  double get zoomScale => _scale;
+  Rect get visibleSceneRect => _view.visibleRect(_viewport);
+  Offset screenToPage(Offset local) => _view.screenToScene(local);
+  Offset pageToScreen(Offset scene) => _view.sceneToScreen(scene);
   String? _viewPageId;
   String? _selected;
   int? _inkPointer;
@@ -71,12 +99,15 @@ class NoteCanvasState extends State<NoteCanvas> {
   Offset? _dragStartGlobal;
   Offset? _dragStartPosition;
   Size? _resizeStart;
+  bool _imageMenuOpen = false;
+  bool _imageEditing = false;
+  String? _movingImageId;
 
-  Offset _scene(Offset local) => (local - _offset) / _scale;
+  Offset _scene(Offset local) => _view.screenToScene(local);
 
   Offset _inside(Offset point) => Offset(
-    point.dx.clamp(0, pageWidth).toDouble(),
-    point.dy.clamp(0, pageHeight).toDouble(),
+    point.dx.clamp(-9999999.0, 9999999.0).toDouble(),
+    point.dy.clamp(-9999999.0, 9999999.0).toDouble(),
   );
 
   @override
@@ -88,23 +119,143 @@ class NoteCanvasState extends State<NoteCanvas> {
       _edited = false;
       _typingId = null;
       _selected = null;
+      _inkCache.clear();
+      _inkBatches = [];
+      _batchedStrokes = [];
+      _movingImageId = null;
     }
+    if (oldWidget.tool != widget.tool) _movingImageId = null;
   }
 
+  @override
+  void dispose() {
+    _inkRepaint.dispose();
+    _inkCache.dispose();
+    super.dispose();
+  }
+
+  void _syncCompletedInk() {
+    final completed = widget.page.strokes
+        .where((stroke) => !identical(stroke, _activeStroke))
+        .toList();
+    var same = completed.length == _batchedStrokes.length;
+    if (same) {
+      for (var i = 0; i < completed.length; i++) {
+        if (!identical(completed[i], _batchedStrokes[i])) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return;
+    final next = <List<InkDrawing>>[];
+    const batchSize = 32;
+    for (var start = 0; start < completed.length; start += batchSize) {
+      final end = math.min(completed.length, start + batchSize);
+      final batch = start ~/ batchSize;
+      var reuse =
+          batch < _inkBatches.length &&
+          end <= _batchedStrokes.length &&
+          _inkBatches[batch].length == end - start;
+      for (var i = start; reuse && i < end; i++) {
+        reuse = identical(completed[i], _batchedStrokes[i]);
+      }
+      next.add(
+        reuse
+            ? _inkBatches[batch]
+            : List.unmodifiable([
+                for (var i = start; i < end; i++) _inkCache.sync(completed[i]),
+              ]),
+      );
+    }
+    _inkBatches = next;
+    _batchedStrokes = completed;
+    _inkCache.retain(widget.page.strokes);
+  }
+
+  CanvasTransform _homeView() => CanvasTransform(
+    scale: math.min(0.85, math.max(0.25, (_viewport.width - 24) / 720)),
+    offset: const Offset(12, 12),
+  );
+
   void resetView() {
-    setState(() {
-      _scale = math.min(0.85, math.max(0.25, (_viewport.width - 24) / 720));
-      _offset = const Offset(12, 12);
-    });
+    finishStroke();
+    setState(() => _view = _homeView());
   }
 
   void zoomBy(double factor) {
-    final center = Offset(_viewport.width / 2, _viewport.height / 2);
-    final anchor = _scene(center);
-    setState(() {
-      _scale = (_scale * factor).clamp(0.15, 3).toDouble();
-      _offset = center - anchor * _scale;
-    });
+    if (!factor.isFinite || factor <= 0) return;
+    zoomTo(
+      (_scale * factor).clamp(
+        CanvasTransform.minScale,
+        CanvasTransform.maxScale,
+      ),
+    );
+  }
+
+  void zoomTo(double scale, {Offset? focalPoint}) {
+    if (!scale.isFinite || scale <= 0) return;
+    finishStroke();
+    setState(
+      () => _view = _view.zoomAt(
+        scale,
+        focalPoint ?? _viewport.center(Offset.zero),
+      ),
+    );
+  }
+
+  void panBy(Offset screenDelta) {
+    finishStroke();
+    setState(() => _view = _view.panBy(screenDelta));
+  }
+
+  Rect _textBounds(NoteText text) {
+    final charactersPerLine = math.max(1, (text.width - 20) / text.fontSize);
+    final lines = text.text
+        .split('\n')
+        .fold<int>(
+          0,
+          (total, line) =>
+              total + math.max(1, (line.length / charactersPerLine).ceil()),
+        );
+    return Rect.fromLTWH(
+      text.x,
+      text.y,
+      text.width,
+      (lines + 1) * text.fontSize * 1.45 + 70,
+    );
+  }
+
+  Rect? _contentBounds() {
+    Rect? bounds;
+    void include(Rect rect) =>
+        bounds = bounds == null ? rect : bounds!.expandToInclude(rect);
+    for (final stroke in widget.page.strokes) {
+      if (stroke.points.isNotEmpty) include(inkBounds(stroke));
+    }
+    for (final text in widget.page.texts) {
+      include(_textBounds(text));
+    }
+    for (final image in widget.page.images) {
+      include(Rect.fromLTWH(image.x, image.y, image.width, image.height));
+    }
+    return bounds;
+  }
+
+  void fitContent() {
+    finishStroke();
+    final bounds = _contentBounds();
+    setState(
+      () => _view = bounds == null
+          ? _homeView()
+          : CanvasTransform.fit(bounds, _viewport),
+    );
+  }
+
+  bool _overControls(Offset global) {
+    final box = _viewControls.currentContext?.findRenderObject() as RenderBox?;
+    return box != null &&
+        (Offset.zero & box.size).contains(box.globalToLocal(global));
   }
 
   void addText([Offset? position]) {
@@ -155,10 +306,7 @@ class NoteCanvasState extends State<NoteCanvas> {
       finishStroke();
       widget.onBeforeEdit();
       final point = _inside(_scene(const Offset(40, 120)));
-      final width = math
-          .min(700.0, pageWidth - point.dx)
-          .clamp(80.0, 700.0)
-          .toDouble();
+      final width = math.min(700.0, 100000.0 * ratio);
       final note = NoteImage(
         bytes: png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
         x: point.dx,
@@ -191,17 +339,22 @@ class NoteCanvasState extends State<NoteCanvas> {
   }
 
   void _down(PointerDownEvent event) {
-    if (!_canInk(event) || _inkPointer != null) return;
+    if (!_canInk(event) ||
+        _inkPointer != null ||
+        _overControls(event.position)) {
+      return;
+    }
     FocusScope.of(context).unfocus();
     _typingId = null;
     final point = _scene(event.localPosition);
-    if (point.dx < 0 ||
-        point.dy < 0 ||
-        point.dx > pageWidth ||
-        point.dy > pageHeight) {
+    if (!point.dx.isFinite ||
+        !point.dy.isFinite ||
+        point.dx.abs() > 9999999 ||
+        point.dy.abs() > 9999999) {
       return;
     }
     _inkPointer = event.pointer;
+    widget.onInkActivityChanged?.call(true);
     if (_touchGestureActive) _touchGestureBlocked = true;
     _erasing =
         widget.tool == CanvasTool.eraser ||
@@ -213,7 +366,7 @@ class NoteCanvasState extends State<NoteCanvas> {
     if (_erasing) {
       _erase(point);
     } else {
-      widget.onBeforeEdit();
+      (widget.onBeforeInk ?? widget.onBeforeEdit)();
       _activeStroke = InkStroke(
         color: widget.inkColor,
         width: widget.penWidth,
@@ -252,21 +405,47 @@ class NoteCanvasState extends State<NoteCanvas> {
       _erase(point);
       return;
     }
+    _appendInk(point, _pressure(event));
+  }
+
+  void _appendInk(Offset point, double pressure, {bool endpoint = false}) {
     final stroke = _activeStroke;
     if (stroke == null) return;
     final last = stroke.points.last;
-    if ((Offset(last.x, last.y) - point).distance < 0.8) return;
-    setState(
-      () => stroke.points.add(
-        InkPoint(x: point.dx, y: point.dy, pressure: _pressure(event)),
-      ),
-    );
+    final distance = (Offset(last.x, last.y) - point).distance;
+    // Filter screen jitter, not document detail. At 6400% a 0.01-unit mark
+    // must not disappear because of the old 0.8-document-unit threshold.
+    if (distance < (endpoint ? 1e-10 : 0.25 / _scale) &&
+        (endpoint || (pressure - last.pressure).abs() < 0.03)) {
+      return;
+    }
+    stroke.points.add(InkPoint(x: point.dx, y: point.dy, pressure: pressure));
+    // Notify only the live ink paint layer; no widget rebuild, image layout,
+    // background repaint, or old-letter geometry work for a pen sample.
+    _inkRepaint.value++;
+  }
+
+  void _up(PointerUpEvent event) {
+    if (event.pointer != _inkPointer) return;
+    if (!_erasing && _activeStroke != null) {
+      _appendInk(
+        _inside(_scene(event.localPosition)),
+        _activeStroke!.points.last.pressure,
+        endpoint: true,
+      );
+    }
+    finishStroke();
   }
 
   void finishStroke() {
+    final wasInking = isInking;
+    final hadLiveStroke = _activeStroke != null;
+    _activeStroke?.freezePoints();
     _inkPointer = null;
     _activeStroke = null;
     _eraserHistoryRecorded = false;
+    if (hadLiveStroke && mounted) setState(() {});
+    if (wasInking) widget.onInkActivityChanged?.call(false);
     if (_edited) {
       _edited = false;
       widget.onChanged();
@@ -278,66 +457,33 @@ class NoteCanvasState extends State<NoteCanvas> {
     final replacements = <InkStroke>[];
     var changed = false;
     for (final stroke in widget.page.strokes) {
-      final samples = <InkPoint>[];
-      for (var i = 0; i < stroke.points.length; i++) {
-        final point = stroke.points[i];
-        if (i > 0) {
-          final previous = stroke.points[i - 1];
-          final distance =
-              (Offset(point.x, point.y) - Offset(previous.x, previous.y))
-                  .distance;
-          final steps = (distance / math.max(4, radius / 2)).ceil().clamp(
-            1,
-            200,
-          );
-          for (var step = 1; step < steps; step++) {
-            final t = step / steps;
-            samples.add(
-              InkPoint(
-                x: previous.x + (point.x - previous.x) * t,
-                y: previous.y + (point.y - previous.y) * t,
-                pressure:
-                    previous.pressure +
-                    (point.pressure - previous.pressure) * t,
-              ),
-            );
-          }
-        }
-        samples.add(point);
-      }
-      final hit = samples.any(
-        (point) => (Offset(point.x, point.y) - center).distance <= radius,
-      );
+      final effectiveRadius = radius + stroke.width / 2;
+      final hit =
+          inkBounds(stroke).overlaps(
+            Rect.fromCircle(center: center, radius: effectiveRadius),
+          ) &&
+          inkIntersectsCircle(stroke.points, center, effectiveRadius);
       if (!hit) {
         replacements.add(stroke);
         continue;
       }
       changed = true;
       if (!widget.partialEraser) continue;
-      var segment = <InkPoint>[];
-      void keepSegment() {
-        if (segment.isNotEmpty) {
-          replacements.add(
-            InkStroke(
-              points: segment,
-              color: stroke.color,
-              width: stroke.width,
-              opacity: stroke.opacity,
-              penType: stroke.penType,
-            ),
-          );
-        }
-        segment = [];
+      for (final fragment in eraseInkCircle(
+        stroke.points,
+        center,
+        effectiveRadius,
+      )) {
+        replacements.add(
+          InkStroke(
+            points: fragment,
+            color: stroke.color,
+            width: stroke.width,
+            opacity: stroke.opacity,
+            penType: stroke.penType,
+          ),
+        );
       }
-
-      for (final point in samples) {
-        if ((Offset(point.x, point.y) - center).distance <= radius) {
-          keepSegment();
-        } else {
-          segment.add(point);
-        }
-      }
-      keepSegment();
     }
     if (!changed) return;
     if (!_eraserHistoryRecorded) {
@@ -378,10 +524,7 @@ class NoteCanvasState extends State<NoteCanvas> {
     final point =
         _dragStartPosition! +
         (details.globalPosition - _dragStartGlobal!) / _scale;
-    return Offset(
-      point.dx.clamp(0, math.max(0, pageWidth - width)).toDouble(),
-      point.dy.clamp(0, math.max(0, pageHeight - height)).toDouble(),
-    );
+    return _inside(point);
   }
 
   void _removeText(NoteText text) {
@@ -396,75 +539,196 @@ class NoteCanvasState extends State<NoteCanvas> {
     widget.onChanged();
   }
 
-  Widget _text(NoteText note) {
-    final moving = widget.tool == CanvasTool.select;
-    return Positioned(
-      left: note.x,
-      top: note.y,
-      width: note.width,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border.all(
-            color: moving || _selected == note.id
-                ? const Color(0xff7854ac)
-                : Colors.transparent,
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (moving)
-              GestureDetector(
-                onPanStart: (details) => _startDrag(details, note.x, note.y),
-                onPanUpdate: (details) {
-                  final point = _dragPosition(details, width: note.width);
-                  setState(() {
-                    note.x = point.dx;
-                    note.y = point.dy;
-                  });
-                },
-                onPanEnd: (_) => widget.onChanged(),
-                child: Container(
-                  color: const Color(0xff7854ac).withValues(alpha: 0.15),
-                  height: 38,
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 8),
-                      const Icon(Icons.drag_indicator, size: 24),
-                      const Expanded(child: Text('Text box')),
-                      IconButton(
-                        onPressed: () => _removeText(note),
-                        icon: const Icon(Icons.close, size: 20),
-                        tooltip: 'Delete text box',
-                      ),
-                    ],
+  Future<void> _imageActions(NoteImage note) async {
+    if (isInking || _imageMenuOpen || _imageEditing) return;
+    final page = widget.page;
+    _imageMenuOpen = true;
+    setState(() => _selected = note.id);
+    String? action;
+    try {
+      action = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (context) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const ListTile(
+                  title: Text('Image actions'),
+                  subtitle: Text(
+                    'Hold with a finger to open this menu. Edits support Undo.',
                   ),
                 ),
-              ),
-            NoteTextEditor(
-              key: ValueKey(note.id),
-              note: note,
-              readOnly: widget.tool != CanvasTool.text,
-              autofocus: _selected == note.id && widget.tool == CanvasTool.text,
-              dark: widget.darkMode,
-              onChanged: (value) => _textChanged(note, value),
-              onFocus: () => setState(() => _selected = note.id),
+                for (final item in <(String, String, IconData)>[
+                  ('move', 'Move / resize', Icons.open_with),
+                  ('flip-h', 'Flip horizontally', Icons.flip),
+                  ('flip-v', 'Flip vertically', Icons.flip_camera_android),
+                  ('crop', 'Crop image', Icons.crop),
+                  ('delete', 'Delete image', Icons.delete_outline),
+                ])
+                  ListTile(
+                    key: ValueKey('image-action-${item.$1}'),
+                    leading: Icon(item.$3),
+                    title: Text(item.$2),
+                    onTap: () => Navigator.pop(context, item.$1),
+                  ),
+                ListTile(
+                  title: const Text('Cancel'),
+                  onTap: () => Navigator.pop(context),
+                ),
+              ],
             ),
-          ],
+          ),
+        ),
+      );
+    } finally {
+      _imageMenuOpen = false;
+    }
+    if (!mounted ||
+        !identical(widget.page, page) ||
+        !page.images.contains(note)) {
+      return;
+    }
+    if (action == 'move') {
+      setState(() => _movingImageId = note.id);
+      widget.onToolRequested?.call(CanvasTool.select);
+      return;
+    }
+    if (action == 'delete') {
+      _removeImage(note);
+      return;
+    }
+    if (action != 'flip-h' && action != 'flip-v' && action != 'crop') return;
+    _imageEditing = true;
+    try {
+      Rect? crop;
+      if (action == 'crop') {
+        crop = await showNoteImageCropDialog(context, note.bytes);
+        if (crop == null || crop == const Rect.fromLTWH(0, 0, 1, 1)) return;
+      }
+      final bytes = crop == null
+          ? await flipNoteImage(note.bytes, horizontal: action == 'flip-h')
+          : await cropNoteImage(note.bytes, crop);
+      if (!mounted ||
+          !identical(widget.page, page) ||
+          !page.images.contains(note)) {
+        return;
+      }
+      widget.onBeforeEdit();
+      final replacement = NoteImage(
+        id: note.id,
+        bytes: bytes,
+        x: note.x + (crop?.left ?? 0) * note.width,
+        y: note.y + (crop?.top ?? 0) * note.height,
+        width: note.width * (crop?.width ?? 1),
+        height: note.height * (crop?.height ?? 1),
+      );
+      setState(() => page.images[page.images.indexOf(note)] = replacement);
+      widget.onChanged();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not edit this image. The original is unchanged. $error',
+            ),
+          ),
+        );
+      }
+    } finally {
+      _imageEditing = false;
+    }
+  }
+
+  Widget _text(NoteText note, Offset origin) {
+    final moving = widget.tool == CanvasTool.select;
+    return Positioned(
+      key: ValueKey('text-${note.id}'),
+      left: note.x - origin.dx,
+      top: note.y - origin.dy,
+      width: note.width,
+      child: IgnorePointer(
+        ignoring:
+            widget.tool == CanvasTool.draw || widget.tool == CanvasTool.eraser,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border.all(
+              color: moving || _selected == note.id
+                  ? const Color(0xff7854ac)
+                  : Colors.transparent,
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (moving)
+                GestureDetector(
+                  dragStartBehavior: DragStartBehavior.down,
+                  onPanStart: (details) => _startDrag(details, note.x, note.y),
+                  onPanUpdate: (details) {
+                    final point = _dragPosition(details, width: note.width);
+                    setState(() {
+                      note.x = point.dx;
+                      note.y = point.dy;
+                    });
+                  },
+                  onPanEnd: (_) => widget.onChanged(),
+                  child: Container(
+                    color: const Color(0xff7854ac).withValues(alpha: 0.15),
+                    height: 38,
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 8),
+                        const Icon(Icons.drag_indicator, size: 24),
+                        const Expanded(child: Text('Text box')),
+                        IconButton(
+                          onPressed: () => _removeText(note),
+                          icon: const Icon(Icons.close, size: 20),
+                          tooltip: 'Delete text box',
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              NoteTextEditor(
+                key: ValueKey(note.id),
+                note: note,
+                readOnly: widget.tool != CanvasTool.text,
+                autofocus:
+                    _selected == note.id && widget.tool == CanvasTool.text,
+                dark: widget.darkMode,
+                onChanged: (value) => _textChanged(note, value),
+                onFocus: () => setState(() => _selected = note.id),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _image(NoteImage note) {
-    final moving = widget.tool == CanvasTool.select;
+  Widget _image(NoteImage note, Offset origin) {
+    final moving =
+        widget.tool == CanvasTool.select || _movingImageId == note.id;
     return Positioned(
-      left: note.x,
-      top: note.y,
+      key: ValueKey('image-${note.id}'),
+      left: note.x - origin.dx,
+      top: note.y - origin.dy,
       width: note.width,
       height: note.height,
       child: GestureDetector(
-        onTap: () => setState(() => _selected = note.id),
+        dragStartBehavior: DragStartBehavior.down,
+        supportedDevices: {
+          PointerDeviceKind.touch,
+          PointerDeviceKind.mouse,
+          if (moving) PointerDeviceKind.stylus,
+          if (moving) PointerDeviceKind.invertedStylus,
+        },
+        onLongPress: () => _imageActions(note),
+        onSecondaryTap: () => _imageActions(note),
+        onTap: moving ? () => setState(() => _selected = note.id) : null,
         onPanStart: moving
             ? (details) => _startDrag(details, note.x, note.y)
             : null,
@@ -517,6 +781,7 @@ class NoteCanvasState extends State<NoteCanvas> {
                 right: 0,
                 bottom: 0,
                 child: GestureDetector(
+                  dragStartBehavior: DragStartBehavior.down,
                   onPanStart: (details) {
                     widget.onBeforeEdit();
                     _dragStartGlobal = details.globalPosition;
@@ -526,9 +791,10 @@ class NoteCanvasState extends State<NoteCanvas> {
                     final delta =
                         (details.globalPosition - _dragStartGlobal!) / _scale;
                     final ratio = _resizeStart!.width / _resizeStart!.height;
+                    final maximumWidth = math.min(100000.0, 100000.0 * ratio);
                     setState(() {
                       note.width = (_resizeStart!.width + delta.dx)
-                          .clamp(80.0, math.max(80, pageWidth - note.x))
+                          .clamp(math.min(8.0, maximumWidth), maximumWidth)
                           .toDouble();
                       note.height = note.width / ratio;
                     });
@@ -555,39 +821,69 @@ class NoteCanvasState extends State<NoteCanvas> {
 
   @override
   Widget build(BuildContext context) {
+    canvasBuildCount++;
     return LayoutBuilder(
       builder: (context, constraints) {
         _viewport = constraints.biggest;
         if (_viewPageId != widget.page.id) {
+          if (_viewPageId != null) _pageViews[_viewPageId!] = _view;
           _viewPageId = widget.page.id;
-          _scale = math.min(0.85, math.max(0.25, (_viewport.width - 24) / 720));
-          _offset = const Offset(12, 12);
+          final bounds = _contentBounds();
+          final farAway =
+              bounds != null &&
+              (bounds.left < 0 ||
+                  bounds.top < 0 ||
+                  bounds.right > pageWidth ||
+                  bounds.bottom > pageHeight);
+          _view =
+              _pageViews[widget.page.id] ??
+              (farAway ? CanvasTransform.fit(bounds, _viewport) : _homeView());
         }
+        for (final stroke in widget.page.strokes) {
+          if (!identical(stroke, _activeStroke)) stroke.freezePoints();
+        }
+        _syncCompletedInk();
+        final visible = visibleSceneRect;
+        final origin = visible.topLeft;
+        final objectsVisible = visible.inflate(100 / _scale);
         return Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: _down,
           onPointerMove: _move,
-          onPointerUp: (event) {
-            if (event.pointer == _inkPointer) finishStroke();
-          },
+          onPointerUp: _up,
           onPointerCancel: (event) {
             if (event.pointer == _inkPointer) finishStroke();
           },
           onPointerSignal: (event) {
-            if (event is PointerScrollEvent) {
-              GestureBinding.instance.pointerSignalResolver.register(event, (
-                event,
-              ) {
-                setState(
-                  () => _offset -= (event as PointerScrollEvent).scrollDelta,
-                );
+            if (event is! PointerScrollEvent || _inkPointer != null) return;
+            GestureBinding.instance.pointerSignalResolver.register(event, (
+              signal,
+            ) {
+              final scroll = signal as PointerScrollEvent;
+              setState(() {
+                if (HardwareKeyboard.instance.isControlPressed ||
+                    HardwareKeyboard.instance.isMetaPressed) {
+                  _view = _view.zoomAt(
+                    _scale *
+                        math.exp(
+                          (-scroll.scrollDelta.dy / 300).clamp(-10.0, 10.0),
+                        ),
+                    scroll.localPosition,
+                  );
+                } else {
+                  final delta = HardwareKeyboard.instance.isShiftPressed
+                      ? Offset(scroll.scrollDelta.dy, scroll.scrollDelta.dx)
+                      : scroll.scrollDelta;
+                  _view = _view.panBy(-delta);
+                }
               });
-            }
+            });
           },
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             supportedDevices: {
               PointerDeviceKind.touch,
+              PointerDeviceKind.trackpad,
               if (widget.tool == CanvasTool.select) PointerDeviceKind.mouse,
             },
             onScaleStart: (details) {
@@ -598,108 +894,183 @@ class NoteCanvasState extends State<NoteCanvas> {
             },
             onScaleUpdate: (details) {
               if (_inkPointer != null || _touchGestureBlocked) return;
-              setState(() {
-                _scale = (_gestureScale * details.scale)
-                    .clamp(0.15, 3)
-                    .toDouble();
-                _offset = details.localFocalPoint - _gestureAnchor * _scale;
-              });
+              final scale = (_gestureScale * details.scale)
+                  .clamp(CanvasTransform.minScale, CanvasTransform.maxScale)
+                  .toDouble();
+              setState(
+                () => _view = CanvasTransform(
+                  scale: scale,
+                  offset: details.localFocalPoint - _gestureAnchor * scale,
+                ),
+              );
             },
             onScaleEnd: (_) {
               _touchGestureActive = false;
               _touchGestureBlocked = false;
             },
             child: ClipRect(
-              child: ColoredBox(
-                color: widget.darkMode
-                    ? const Color(0xff0d0d0d)
-                    : const Color(0xffdedbd7),
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      width: pageWidth,
-                      height: pageHeight,
-                      child: Transform(
-                        alignment: Alignment.topLeft,
-                        transform: Matrix4.identity()
-                          ..translateByDouble(_offset.dx, _offset.dy, 0, 1)
-                          ..scaleByDouble(_scale, _scale, 1, 1),
-                        child: RepaintBoundary(
-                          child: Stack(
-                            fit: StackFit.expand,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: widget.tool == CanvasTool.text
+                        ? (details) => addText(_scene(details.localPosition))
+                        : null,
+                    child: CustomPaint(
+                      painter: PagePaperPainter(
+                        background: widget.page.background,
+                        dark: widget.darkMode,
+                        view: _view,
+                      ),
+                    ),
+                  ),
+                  // Only a viewport-sized region of the world is laid out. Rebasing
+                  // each object near the camera also avoids float precision loss.
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: _viewport.width / _scale,
+                    height: _viewport.height / _scale,
+                    child: Transform.scale(
+                      scale: _scale,
+                      alignment: Alignment.topLeft,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          for (final image in widget.page.images)
+                            if (objectsVisible.overlaps(
+                              Rect.fromLTWH(
+                                image.x,
+                                image.y,
+                                image.width,
+                                image.height,
+                              ),
+                            ))
+                              _image(image, origin),
+                          for (final text in widget.page.texts)
+                            if (objectsVisible.overlaps(_textBounds(text)) ||
+                                (_selected == text.id &&
+                                    widget.tool == CanvasTool.text))
+                              _text(text, origin),
+                        ],
+                      ),
+                    ),
+                  ),
+                  for (var batch = 0; batch < _inkBatches.length; batch++)
+                    IgnorePointer(
+                      child: RepaintBoundary(
+                        key: ValueKey('ink-${widget.page.id}-$batch'),
+                        child: CustomPaint(
+                          painter: _CompletedInkPainter(
+                            drawings: _inkBatches[batch],
+                            view: _view,
+                            onPaint: () => completedInkPaintCount++,
+                          ),
+                        ),
+                      ),
+                    ),
+                  IgnorePointer(
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        painter: _LiveInkPainter(
+                          repaint: _inkRepaint,
+                          cache: _inkCache,
+                          stroke: () => _activeStroke,
+                          view: _view,
+                          onPaint: () => liveInkPaintCount++,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (widget.page.texts.isEmpty &&
+                      widget.page.images.isEmpty &&
+                      widget.page.strokes.isEmpty)
+                    const Positioned(
+                      left: 24,
+                      top: 28,
+                      right: 24,
+                      child: IgnorePointer(
+                        child: Text(
+                          'Write anywhere with your pen.\nUse fingers to pan and pinch to zoom.\nChoose a fine nib and zoom in for tiny writing.',
+                          style: TextStyle(
+                            color: Color(0xff8b8493),
+                            fontSize: 16,
+                            height: 1.7,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Positioned(
+                    right: 12,
+                    bottom: 12,
+                    child: Material(
+                      key: _viewControls,
+                      color: Theme.of(context).colorScheme.surface
+                          .withValues(alpha: 0.95),
+                      borderRadius: BorderRadius.circular(10),
+                      child: PopupMenuButton<double>(
+                        tooltip: 'Zoom and canvas navigation',
+                        onSelected: (value) {
+                          if (value == -1) {
+                            fitContent();
+                          } else if (value == -2) {
+                            resetView();
+                          } else {
+                            zoomTo(value);
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                            value: -1,
+                            child: Text('Fit all notes'),
+                          ),
+                          const PopupMenuItem(
+                            value: -2,
+                            child: Text('Return to origin'),
+                          ),
+                          const PopupMenuDivider(),
+                          for (final scale in [
+                            0.00001,
+                            0.0001,
+                            0.001,
+                            0.01,
+                            0.1,
+                            0.25,
+                            0.5,
+                            1.0,
+                            2.0,
+                            4.0,
+                            8.0,
+                            16.0,
+                            32.0,
+                            64.0,
+                          ])
+                            PopupMenuItem(
+                              value: scale,
+                              child: Text(_zoomLabel(scale)),
+                            ),
+                        ],
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTapUp: widget.tool == CanvasTool.text
-                                    ? (details) =>
-                                          addText(details.localPosition)
-                                    : null,
-                                child: CustomPaint(
-                                  painter: PagePaperPainter(
-                                    background: widget.page.background,
-                                    dark: widget.darkMode,
-                                  ),
-                                ),
+                              Text(
+                                '${_zoomLabel(_scale)} • ${widget.tool.label}',
                               ),
-                              for (final image in widget.page.images)
-                                _image(image),
-                              for (final text in widget.page.texts) _text(text),
-                              IgnorePointer(
-                                child: CustomPaint(
-                                  painter: InkPainter(
-                                    strokes: widget.page.strokes,
-                                  ),
-                                ),
-                              ),
-                              if (widget.page.texts.isEmpty &&
-                                  widget.page.images.isEmpty &&
-                                  widget.page.strokes.isEmpty)
-                                const Positioned(
-                                  left: 80,
-                                  top: 90,
-                                  child: IgnorePointer(
-                                    child: Text(
-                                      'Write with your pen, or choose Text to type.\nUse fingers to pan and pinch to zoom.',
-                                      style: TextStyle(
-                                        color: Color(0xff8b8493),
-                                        fontSize: 26,
-                                        height: 1.7,
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                              const SizedBox(width: 4),
+                              const Icon(Icons.expand_more, size: 16),
                             ],
                           ),
                         ),
                       ),
                     ),
-                    Positioned(
-                      right: 12,
-                      bottom: 12,
-                      child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.surface
-                                .withValues(alpha: 0.9),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
-                            ),
-                            child: Text(
-                              '${(_scale * 100).round()}% • ${widget.tool.label}',
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -707,6 +1078,11 @@ class NoteCanvasState extends State<NoteCanvas> {
       },
     );
   }
+}
+
+String _zoomLabel(double scale) {
+  final percent = scale * 100;
+  return '${percent < 1 ? percent.toStringAsPrecision(2) : percent.round()}%';
 }
 
 class NoteTextEditor extends StatefulWidget {
@@ -774,10 +1150,16 @@ class _NoteTextEditorState extends State<NoteTextEditor> {
   );
 }
 
+/// Viewport-only adaptive guides: zooming out never paints millions of lines.
 class PagePaperPainter extends CustomPainter {
-  const PagePaperPainter({required this.background, required this.dark});
+  const PagePaperPainter({
+    required this.background,
+    required this.dark,
+    required this.view,
+  });
   final String background;
   final bool dark;
+  final CanvasTransform view;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -789,61 +1171,90 @@ class PagePaperPainter extends CustomPainter {
     final line = Paint()
       ..color = dark ? const Color(0xff3e3a46) : const Color(0xffddd9e5)
       ..strokeWidth = 1;
-    for (double y = 0; y < size.height; y += 44) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), line);
+    var spacing = 44.0;
+    while (spacing * view.scale < 24) {
+      spacing *= 2;
+    }
+    while (spacing * view.scale > 120) {
+      spacing /= 2;
+    }
+    final visible = view.visibleRect(size);
+    for (
+      var y = (visible.top / spacing).ceil() * spacing;
+      y <= visible.bottom;
+      y += spacing
+    ) {
+      final screen = (y - visible.top) * view.scale;
+      canvas.drawLine(Offset(0, screen), Offset(size.width, screen), line);
     }
     if (background == 'grid') {
-      for (double x = 0; x < size.width; x += 44) {
-        canvas.drawLine(Offset(x, 0), Offset(x, size.height), line);
+      for (
+        var x = (visible.left / spacing).ceil() * spacing;
+        x <= visible.right;
+        x += spacing
+      ) {
+        final screen = (x - visible.left) * view.scale;
+        canvas.drawLine(Offset(screen, 0), Offset(screen, size.height), line);
       }
     }
   }
 
   @override
   bool shouldRepaint(covariant PagePaperPainter oldDelegate) =>
-      oldDelegate.background != background || oldDelegate.dark != dark;
+      oldDelegate.background != background ||
+      oldDelegate.dark != dark ||
+      oldDelegate.view != view;
 }
 
-class InkPainter extends CustomPainter {
-  const InkPainter({required this.strokes});
-  final List<InkStroke> strokes;
+/// Completed letter batches have independent retained layers. Appending a
+/// sample to the live stroke does not invalidate or repaint these batches.
+class _CompletedInkPainter extends CustomPainter {
+  const _CompletedInkPainter({
+    required this.drawings,
+    required this.view,
+    required this.onPaint,
+  });
+  final List<InkDrawing> drawings;
+  final CanvasTransform view;
+  final VoidCallback onPaint;
 
   @override
   void paint(Canvas canvas, Size size) {
-    for (final stroke in strokes) {
-      if (stroke.points.isEmpty) continue;
-      final paint = Paint()
-        ..color = Color(stroke.color).withValues(alpha: stroke.opacity)
-        ..strokeWidth = stroke.width
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round
-        ..style = PaintingStyle.stroke;
-      if (stroke.points.length == 1) {
-        final point = stroke.points.first;
-        canvas.drawCircle(
-          Offset(point.x, point.y),
-          stroke.width / 2,
-          paint..style = PaintingStyle.fill,
-        );
-      } else if (stroke.penType == 'ballpoint') {
-        for (var i = 1; i < stroke.points.length; i++) {
-          final a = stroke.points[i - 1];
-          final b = stroke.points[i];
-          paint.strokeWidth =
-              stroke.width * (0.5 + (a.pressure + b.pressure) * 0.25);
-          canvas.drawLine(Offset(a.x, a.y), Offset(b.x, b.y), paint);
-        }
-      } else {
-        final path = Path()
-          ..moveTo(stroke.points.first.x, stroke.points.first.y);
-        for (final point in stroke.points.skip(1)) {
-          path.lineTo(point.x, point.y);
-        }
-        canvas.drawPath(path, paint);
-      }
+    onPaint();
+    for (final drawing in drawings) {
+      drawing.paint(canvas, view, size);
     }
   }
 
   @override
-  bool shouldRepaint(covariant InkPainter oldDelegate) => true;
+  bool shouldRepaint(covariant _CompletedInkPainter oldDelegate) =>
+      !identical(drawings, oldDelegate.drawings) ||
+      view.scale != oldDelegate.view.scale ||
+      view.offset != oldDelegate.view.offset;
+}
+
+/// The notifier bypasses build/layout. Incremental geometry caching visits only
+/// appended points and a bounded unfinished chunk, not every earlier letter.
+class _LiveInkPainter extends CustomPainter {
+  _LiveInkPainter({
+    required Listenable repaint,
+    required this.cache,
+    required this.stroke,
+    required this.view,
+    required this.onPaint,
+  }) : super(repaint: repaint);
+  final InkRenderCache cache;
+  final InkStroke? Function() stroke;
+  final CanvasTransform view;
+  final VoidCallback onPaint;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    onPaint();
+    final active = stroke();
+    if (active != null) cache.sync(active).paint(canvas, view, size);
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveInkPainter oldDelegate) => true;
 }

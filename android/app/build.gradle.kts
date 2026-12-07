@@ -34,6 +34,11 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            // Current Flutter ignores its deprecated --no-shrink flag. Retain
+            // native plugin descriptors for the compiled-APK registration gate.
+            // Dart release-mode AOT remains enabled independently of Java R8.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }

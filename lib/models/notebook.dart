@@ -75,6 +75,35 @@ class InkStroke {
   double width;
   double opacity;
   String penType;
+  List<InkPoint>? _frozenPoints;
+
+  /// The canvas only appends to the live stroke. Completed points can be shared
+  /// safely by ink-only history checkpoints instead of recopied for each letter.
+  void freezePoints() {
+    if (identical(points, _frozenPoints)) return;
+    points = List<InkPoint>.unmodifiable(points);
+    _frozenPoints = points;
+  }
+
+  InkStroke._shared({
+    required this.id,
+    required this.points,
+    required this.color,
+    required this.width,
+    required this.opacity,
+    required this.penType,
+  }) : _frozenPoints = points;
+
+  InkStroke _inkHistoryCopy() => identical(points, _frozenPoints)
+      ? InkStroke._shared(
+          id: id,
+          points: points,
+          color: color,
+          width: width,
+          opacity: opacity,
+          penType: penType,
+        )
+      : copy();
 
   InkStroke copy() => InkStroke(
     id: id,
@@ -204,6 +233,15 @@ class NotePage {
     strokes: strokes.map((InkStroke stroke) => stroke.copy()).toList(),
     texts: texts.map((NoteText text) => text.copy()).toList(),
     images: images.map((NoteImage image) => image.copy()).toList(),
+  );
+
+  NotePage _inkHistoryCopy() => NotePage(
+    id: id,
+    title: title,
+    background: background,
+    strokes: strokes.map((stroke) => stroke._inkHistoryCopy()).toList(),
+    texts: texts.map((text) => text.copy()).toList(),
+    images: images.map((image) => image.copy()).toList(),
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -609,6 +647,16 @@ class PageHistory {
   void recordBefore(NotePage page) {
     _checkPage(page);
     _push(_undo, page);
+    _redo.clear();
+  }
+
+  /// For the UI's append-only pen action. Mutable/imported strokes still receive
+  /// a deep copy; only explicitly frozen completed point arrays are shared.
+  /// Metadata, object lists, text and image placement remain independent.
+  void recordBeforeInkAppend(NotePage page) {
+    _checkPage(page);
+    _undo.add(page._inkHistoryCopy());
+    if (_undo.length > limit) _undo.removeAt(0);
     _redo.clear();
   }
 

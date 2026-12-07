@@ -1,4 +1,4 @@
-param([string]$Flutter = 'flutter')
+param([string]$Flutter = 'flutter', [ValidateSet('release','debug')][string]$Mode = 'release')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $flags = @('FLUTTER_WINDOWS', 'FLUTTER_LINUX', 'FLUTTER_MACOS')
@@ -15,9 +15,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Dependency/plugin preparation failed. No APK will be built.' }
     $registrant = Join-Path $root 'android\app\src\main\java\io\flutter\plugins\GeneratedPluginRegistrant.java'
     if (!(Test-Path -LiteralPath $registrant)) { throw 'Flutter did not generate Android plugin registration.' }
-    & $Flutter build apk --debug --target-platform android-arm64 --split-per-abi
+    # Release mode is AOT-compiled with Flutter debug assertions/service removed.
+    # Keep existing signing config: changing the key would prevent an in-place update.
+    & $Flutter build apk "--$Mode" --target-platform android-arm64 --split-per-abi
     if ($LASTEXITCODE -ne 0) { throw 'Flutter Android build failed.' }
-    & (Join-Path $PSScriptRoot 'verify_android_apk.ps1') -ApkPath (Join-Path $root 'build\app\outputs\flutter-apk\app-arm64-v8a-debug.apk')
+    & (Join-Path $PSScriptRoot 'verify_android_apk.ps1') -ApkPath (Join-Path $root "build\app\outputs\flutter-apk\app-arm64-v8a-$Mode.apk")
 } finally {
     foreach ($flag in $flags) { [Environment]::SetEnvironmentVariable($flag, $previous[$flag], 'Process') }
     Pop-Location

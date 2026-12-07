@@ -113,20 +113,9 @@ void main() {
     'touch overlapping a pen stroke cannot resume a palm-induced pan',
     (tester) async {
       await open(tester);
-      List<double> transform() => tester
-          .widget<Transform>(
-            find.descendant(
-              of: find.byType(NoteCanvas),
-              matching: find.byWidgetPredicate(
-                (widget) =>
-                    widget is Transform &&
-                    widget.alignment == Alignment.topLeft,
-              ),
-            ),
-          )
-          .transform
-          .storage
-          .toList();
+      Rect transform() => tester
+          .state<NoteCanvasState>(find.byType(NoteCanvas))
+          .visibleSceneRect;
       final before = transform();
       final pen = await tester.startGesture(
         point(tester),
